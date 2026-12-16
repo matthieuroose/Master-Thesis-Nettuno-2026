@@ -1,11 +1,11 @@
 """
-NETTUNO Experiment 1: Square-One Surge LSTM (Single Output: Fx / C_T)
+NETTUNO Experiment 1: Square-One Surge LSTM (Full-Sequence Target, 1 Output: Fx / C_T)
 FLOW Research Group - VUB / ULB (BRUFACE)
 
-Baseline sanity-check pipeline on pure surge runs:
+Baseline pipeline on pure surge runs using full-sequence targets:
 - Inputs: [xi(t), epsilon(t)] only (no My-derived azimuth features)
-- Target: C_T(t) (from zero-mean Fx fluctuations, 1 output)
-- Checks training-set rollout error before/alongside held-out test rollout
+- Target: Full-sequence C_T(t) of shape (N_sub, SEQ_LEN, 1) from zero-mean Fx fluctuations
+- Checks training-set rollout error alongside held-out test rollout
 - Reports physical window duration (SEQ_LEN * dt) and cycle counts
 """
 
@@ -46,7 +46,7 @@ print("Successful load!")
 set_plot_style()
 
 # ==============================================================================
-# 1. USER CONTROL DASHBOARD (SQUARE ONE: SURGE, 1 OUTPUT = Fx)
+# 1. USER CONTROL DASHBOARD (SQUARE ONE: SURGE, FULL-SEQ TARGET, 1 OUTPUT = Fx)
 # ==============================================================================
 EXPERIMENT_1_ROOT = Path(
     r"C:\Users\matth\OneDrive - Vrije Universiteit Brussel\Electromechanical Engineering"
@@ -92,13 +92,14 @@ FILTER_CUTOFF = 20.0
 FILTER_ORDER = 2
 SG_POLYORDER = 3
 
-# Windowing & split (tune SEQ_LEN to test physical memory vs. BPTT length)
+# Full-sequence windowing & split
 SEQ_LEN = 200
 STRIDE = 5
+SEQ_TRAN_SKIP = 10     # Optional initial steps inside each window skipped in loss (0 = all steps)
 SPLIT_RATIO = 0.80
 TEST_SELECTION = "middle"  # "middle" or "last"
 
-# Single-output LSTM architecture: [xi(t), epsilon(t)] -> [C_T(t)]
+# Full-sequence 1-output LSTM architecture: (B, SEQ_LEN, 2) -> (B, SEQ_LEN, 1)
 INPUT_DIM = 2
 OUTPUT_DIM = 1
 NUM_LAYERS = 2
@@ -126,11 +127,11 @@ Q_DYN_THRUST = 0.5 * RHO_AIR * A_ROTOR * (U_INF ** 2)
 
 # Output directory under ...\Plots\<script_name>
 _eps_tag = "all" if INCLUDE_ALL_RUNS else f"eps{MIN_EPSILON or 0:g}-{MAX_EPSILON or 'inf'}"
-_run_tag = f"surge_Fx_seq{SEQ_LEN}_stride{STRIDE}_{FILTER_TYPE.lower()}_{TEST_SELECTION}_{_eps_tag}"
+_run_tag = f"surge_Fx_fullseq_seq{SEQ_LEN}_stride{STRIDE}_{FILTER_TYPE.lower()}_{TEST_SELECTION}_{_eps_tag}"
 OUTPUT_DIR = get_script_plot_dir(__file__) / _run_tag
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-MODEL_CHECKPOINT = OUTPUT_DIR / "best_surge_fx_lstm.pt"
-HISTORY_CHECKPOINT = OUTPUT_DIR / "training_history.pt"
+MODEL_CHECKPOINT = OUTPUT_DIR / "best_surge_fx_fullseq_lstm.pt"
+HISTORY_CHECKPOINT = OUTPUT_DIR / "training_history_fullseq.pt"
 
 
 # ==============================================================================
@@ -229,7 +230,7 @@ def load_and_preprocess_surge_fx(file_path: Path, apply_filter: bool = True):
 
     # Zero-mean fluctuations to avoid session-to-session load-cell tare bias
     fx_fluct = fx - np.mean(fx)
-    c_t_fluct = (fx_fluct / Q_DYN_THRUST).astype(np.float32)[:, None]
+    c_t_fluct = (fx_fluct / Q_DYN_THRUST).astype(np.float32)[:, None]  # shape (T, 1)
     return time_arr, dt, inputs, c_t_fluct
 
 
@@ -245,7 +246,7 @@ class SubsequenceDataset(Dataset):
         return self.X[idx], self.Y[idx]
 
 
-class SurgeThrustLSTM(nn.Module):
+class SurgeThrustFullSeqLSTM(nn.Module):
     def __init__(
         self,
         input_dim: int = INPUT_DIM,
@@ -268,10 +269,16 @@ class SurgeThrustLSTM(nn.Module):
         self.fc_out = nn.Linear(dense1_dim, output_dim)
 
     def forward(self, x, states=None):
-        out, states = self.lstm(x, states)
-        feat = self.act1(self.fc1(out[:, -1, :]))
-        y_pred = self.fc_out(feat)
-        return y_pred, states
+        # x: (B, L, input_dim) -> seq_out: (B, L, hidden_dim)
+        seq_out, states = self.lstm(x, states)
+        feat = self.act1(self.fc1(seq_out))
+        y_seq_pred = self.fc_out(feat)  # (B, L, output_dim)
+        return y_seq_pred, states
+
+
+def compute_seq_loss(criterion: nn.Module, preds: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    skip = min(max(SEQ_TRAN_SKIP, 0), preds.size(1) - 1)
+    return criterion(preds[:, skip:, :], targets[:, skip:, :])
 
 
 def predict_chunked(model: nn.Module, X_cpu: torch.Tensor, chunk_size: int = EVAL_CHUNK_SIZE) -> torch.Tensor:
@@ -285,24 +292,39 @@ def predict_chunked(model: nn.Module, X_cpu: torch.Tensor, chunk_size: int = EVA
     return torch.cat(preds, dim=0)
 
 
-def rollout_single_run(
+def rollout_full_sequence_run(
     model: nn.Module,
     inp_scaled: np.ndarray,
     targ_scaled: np.ndarray,
     mean_y: np.ndarray,
     std_y: np.ndarray,
 ):
+    """
+    Runs full-sequence windows across a continuous run and averages overlapping
+    step predictions at each time index to reconstruct the full trajectory.
+    """
     T = len(inp_scaled)
     if T < SEQ_LEN:
         return None
+
     starts = np.arange(0, T - SEQ_LEN + 1)
     idx_mat = starts[:, None] + np.arange(SEQ_LEN)
-    X_seq = torch.from_numpy(inp_scaled[idx_mat])
-    pred_norm = predict_chunked(model, X_seq).numpy()[:, 0]
+    X_seq = torch.from_numpy(inp_scaled[idx_mat])  # (N_win, SEQ_LEN, 2)
+    pred_wins = predict_chunked(model, X_seq).numpy()[:, :, 0]  # (N_win, SEQ_LEN)
 
-    target_idx = starts + SEQ_LEN - 1
-    pred_fx = (pred_norm * std_y[0] + mean_y[0]) * Q_DYN_THRUST
-    true_fx = (targ_scaled[target_idx, 0] * std_y[0] + mean_y[0]) * Q_DYN_THRUST
+    sum_preds = np.zeros(T, dtype=np.float64)
+    counts = np.zeros(T, dtype=np.float64)
+
+    for w_idx, s in enumerate(starts):
+        sum_preds[s : s + SEQ_LEN] += pred_wins[w_idx]
+        counts[s : s + SEQ_LEN] += 1.0
+
+    valid = counts > 0
+    pred_norm = np.zeros(T, dtype=np.float32)
+    pred_norm[valid] = (sum_preds[valid] / counts[valid]).astype(np.float32)
+
+    pred_fx = (pred_norm[valid] * std_y[0] + mean_y[0]) * Q_DYN_THRUST
+    true_fx = (targ_scaled[valid, 0] * std_y[0] + mean_y[0]) * Q_DYN_THRUST
     denom = max(float(np.max(true_fx) - np.min(true_fx)), 1e-8)
     nrmse = float(np.sqrt(np.mean((true_fx - pred_fx) ** 2)) / denom)
     return true_fx, pred_fx, nrmse
@@ -360,6 +382,7 @@ def main():
         f"[+] SEQ_LEN = {SEQ_LEN} (dt = {dt_val:.4f}s) -> window = {win_sec:.2f}s | "
         f"cycles: {win_sec*0.5:.1f} @ 0.5Hz, {win_sec*1.0:.1f} @ 1.0Hz, {win_sec*2.0:.1f} @ 2.0Hz"
     )
+    print(f"[+] Full-sequence target shape per sample: ({SEQ_LEN}, {OUTPUT_DIM}) | Loss skip: {SEQ_TRAN_SKIP}")
     print(f"[+] Train runs ({len(train_cases)}): {[c['name'] for c in train_cases]}")
     print(f"[+] Held-out test run ({TEST_SELECTION}): {test_case['name']}")
 
@@ -370,7 +393,7 @@ def main():
     mean_y = np.mean(Y_cat, axis=0)
     std_y = np.std(Y_cat, axis=0) + 1e-8
 
-    def make_windows(inp_list, targ_list):
+    def make_fullseq_windows(inp_list, targ_list):
         xs, ys = [], []
         for inp, targ in zip(inp_list, targ_list):
             xn = (inp - mean_x) / std_x
@@ -379,16 +402,16 @@ def main():
             if n < SEQ_LEN:
                 continue
             starts = np.arange(0, n - SEQ_LEN + 1, STRIDE)
-            idx = starts[:, None] + np.arange(SEQ_LEN)
-            xs.append(torch.from_numpy(xn[idx]))
-            ys.append(torch.from_numpy(yn[starts + SEQ_LEN - 1]))
+            idx = starts[:, None] + np.arange(SEQ_LEN)  # (N_win, SEQ_LEN)
+            xs.append(torch.from_numpy(xn[idx]))       # (N_win, SEQ_LEN, 2)
+            ys.append(torch.from_numpy(yn[idx]))       # (N_win, SEQ_LEN, 1)
         return torch.cat(xs, dim=0), torch.cat(ys, dim=0)
 
-    X_tr, Y_tr = make_windows(train_inps, train_targs)
-    X_va, Y_va = make_windows(val_inps, val_targs)
+    X_tr, Y_tr = make_fullseq_windows(train_inps, train_targs)
+    X_va, Y_va = make_fullseq_windows(val_inps, val_targs)
     train_loader = DataLoader(SubsequenceDataset(X_tr, Y_tr), batch_size=BATCH_SIZE, shuffle=True)
 
-    model = SurgeThrustLSTM().to(DEVICE)
+    model = SurgeThrustFullSeqLSTM().to(DEVICE)
     history = {"epoch": [], "train_loss": [], "val_loss": []}
 
     if MODEL_CHECKPOINT.exists() and not FORCE_RETRAIN:
@@ -409,7 +432,7 @@ def main():
                 bx, by = bx.to(DEVICE), by.to(DEVICE)
                 optimizer.zero_grad(set_to_none=True)
                 preds, _ = model(bx)
-                loss = criterion(preds, by)
+                loss = compute_seq_loss(criterion, preds, by)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
                 optimizer.step()
@@ -417,7 +440,7 @@ def main():
 
             tr_loss = tr_sum / len(X_tr)
             va_preds = predict_chunked(model, X_va)
-            va_loss = criterion(va_preds, Y_va).item()
+            va_loss = compute_seq_loss(criterion, va_preds, Y_va).item()
             scheduler.step(va_loss)
 
             history["epoch"].append(ep)
@@ -434,12 +457,12 @@ def main():
         if SAVE_MODELS:
             torch.save(history, HISTORY_CHECKPOINT)
 
-    # 1. Verify fit on training run(s) first before judging test performance
+    # 1. Verify fit on training run(s) first
     train_nrmse_list = []
     first_tr_true, first_tr_pred = None, None
     for c in train_cases:
         _, _, tr_inp, tr_targ = load_and_preprocess_surge_fx(c["path"], apply_filter=True)
-        res = rollout_single_run(
+        res = rollout_full_sequence_run(
             model, (tr_inp - mean_x) / std_x, (tr_targ - mean_y) / std_y, mean_y, std_y
         )
         if res is not None:
@@ -453,22 +476,22 @@ def main():
 
     # 2. Evaluate held-out test run rollout
     _, dt_te, te_inp, te_targ = load_and_preprocess_surge_fx(test_case["path"], apply_filter=True)
-    te_true, te_pred, te_nrmse = rollout_single_run(
+    te_true, te_pred, te_nrmse = rollout_full_sequence_run(
         model, (te_inp - mean_x) / std_x, (te_targ - mean_y) / std_y, mean_y, std_y
     )
     print(f"[Test Rollout]  {test_case['name']:28s} | Fx NRMSE: {te_nrmse * 100:.2f}%")
 
     # Loss plot
     fig_loss, ax_l = plt.subplots(figsize=(7.5, 4.2))
-    ax_l.plot(history["epoch"], history["train_loss"], label="Train MSE")
-    ax_l.plot(history["epoch"], history["val_loss"], label="Val MSE")
+    ax_l.plot(history["epoch"], history["train_loss"], label="Train MSE (Full-Seq)")
+    ax_l.plot(history["epoch"], history["val_loss"], label="Val MSE (Full-Seq)")
     ax_l.set_xlabel("Epoch")
     ax_l.set_ylabel("MSE (Normalized $\\Delta C_T$)")
-    ax_l.set_title(f"Surge $F_x$ Convergence (SEQ_LEN={SEQ_LEN}, {win_sec:.2f}s)")
+    ax_l.set_title(f"Surge $F_x$ Full-Seq Convergence (SEQ_LEN={SEQ_LEN}, {win_sec:.2f}s)")
     ax_l.grid(True)
     ax_l.legend()
     if SAVE_PLOTS:
-        fig_loss.savefig(OUTPUT_DIR / "convergence_surge_fx.pdf", format="pdf", bbox_inches="tight")
+        fig_loss.savefig(OUTPUT_DIR / "convergence_surge_fx_fullseq.pdf", format="pdf", bbox_inches="tight")
 
     # Rollout plot: Training run vs Held-out test run
     fig_r, (ax_tr, ax_te) = plt.subplots(2, 1, figsize=(9.0, 5.5), sharex=False)
@@ -480,21 +503,21 @@ def main():
     ax_tr.plot(t_axis_tr, first_tr_true[:n_show_tr], color="black", alpha=0.65, label=f"Train True ({train_cases[0]['name']})")
     ax_tr.plot(t_axis_tr, first_tr_pred[:n_show_tr], color="blue", label=f"Train Pred (NRMSE={train_nrmse_list[0][1]*100:.1f}%)")
     ax_tr.set_ylabel("$\\Delta F_x$ [N]")
-    ax_tr.set_title("Training Run Rollout Check (Baseline Fit Verification)")
+    ax_tr.set_title("Training Run Full-Seq Rollout Check")
     ax_tr.grid(True)
     ax_tr.legend(loc="upper right")
 
     ax_te.plot(t_axis_te, te_true[:n_show_te], color="black", alpha=0.65, label=f"Test True ({test_case['name']})")
     ax_te.plot(t_axis_te, te_pred[:n_show_te], color="red", label=f"Test Pred (NRMSE={te_nrmse*100:.1f}%)")
-    ax_te.set_xlabel("Relative Window Time [s]")
+    ax_te.set_xlabel("Relative Time [s]")
     ax_te.set_ylabel("$\\Delta F_x$ [N]")
-    ax_te.set_title(f"Held-Out Surge Test Rollout ({test_case['name']})")
+    ax_te.set_title(f"Held-Out Surge Test Full-Seq Rollout ({test_case['name']})")
     ax_te.grid(True)
     ax_te.legend(loc="upper right")
 
     if SAVE_PLOTS:
         fig_r.savefig(
-            OUTPUT_DIR / f"rollout_surge_fx_{test_case['name']}_seq{SEQ_LEN}.pdf",
+            OUTPUT_DIR / f"rollout_surge_fx_fullseq_{test_case['name']}_seq{SEQ_LEN}.pdf",
             format="pdf",
             bbox_inches="tight",
         )
