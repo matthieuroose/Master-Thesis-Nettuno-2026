@@ -6,7 +6,8 @@ Baseline pipeline on pure surge runs using full-sequence targets:
 - Inputs: [xi(t), epsilon(t)] only (no My-derived azimuth features)
 - Target: Full-sequence C_T(t) of shape (N_sub, SEQ_LEN, 1) from zero-mean Fx fluctuations
 - Supports 1-run sanity check (train & rollout on the same run) or multi-run train/test split
-- Reports physical window duration (SEQ_LEN * dt) and cycle counts
+- Includes Gulliver-style LSTM initialization + prefix warm-up rollout to reduce early damping
+- Exports rollout, convergence, input-check, rollout spectrum, and before/after diagnostics
 """
 
 import os
@@ -84,6 +85,13 @@ SAVE_MODELS = True
 SAVE_PLOTS = True
 SHOW_PLOTS = True
 
+# Plot selector flags
+PLOT_ROLLOUT = True
+PLOT_CONVERGENCE = True
+PLOT_INPUT_CHECK = True
+PLOT_RESULT_SPECTRUM = True
+PLOT_BEFORE_AFTER_DIAG = True
+
 # 1-run sanity check mode: trains on ONE run and rolls out on that SAME run
 SINGLE_RUN_SANITY_CHECK = True
 SINGLE_RUN_NAME = None   # e.g. "surge_F0d5_A0d032", or None to pick the first screened surge run
@@ -106,13 +114,18 @@ TARGET_FS = 100.0        # Decimate to 100 Hz after zero-phase filtering (Nyquis
 # At 100 Hz (dt = 0.01 s), SEQ_LEN = 500 is 5.0 s.
 SEQ_LEN = 500
 STRIDE = 1
-SEQ_TRAN_SKIP = 10        # Initial steps inside each window skipped in loss (0 = all steps)
-ROLLOUT_WARMUP_SKIP = 10  # Initial steps inside each window skipped during rollout averaging
+SEQ_TRAN_SKIP = 25          # Initial steps inside each window skipped in loss (0 = all steps)
+ROLLOUT_WARMUP_SKIP = 25    # Initial steps inside each window skipped during rollout averaging
+ROLLOUT_PREFIX_WARMUP_SEC = 2.0  # Reflect-padded warm-up prefix before t = 0 during rollout
 SPLIT_RATIO = 0.80
-TEST_SELECTION = "middle"  # "middle" or "last" (used when SINGLE_RUN_SANITY_CHECK = False)
+TEST_SELECTION = "last"     # "middle" or "last" (used when SINGLE_RUN_SANITY_CHECK = False)
 
-# Rollout plot time span [s]
+# Plot windows & spectrum settings
 PLOT_DURATION_SEC = 5.0
+DIAG_ZOOM_WINDOW = (0.0, 5.0)       # None for full duration
+BEFORE_AFTER_ZOOM_SEC = 5.0
+MAX_SPECTRUM_FREQ = 25.0
+ROTOR_RPM = 240.0
 
 # Full-sequence 1-output LSTM architecture: (B, SEQ_LEN, 2) -> (B, SEQ_LEN, 1)
 INPUT_DIM = 2
@@ -123,7 +136,7 @@ DENSE1_DIM = 32
 DROPOUT = 0.0
 
 # Training & VRAM-safe evaluation hyperparameters
-EPOCHS = 120
+EPOCHS = 1000
 BATCH_SIZE = 256
 LEARNING_RATE = 1e-3
 LR_FACTOR = 0.8
@@ -183,6 +196,18 @@ def filter_signal_zero_phase(
     return filtfilt(b, a, sig - dc) + dc
 
 
+def compute_discrete_fft_amplitude(sig: np.ndarray, dt: float, max_freq: float = MAX_SPECTRUM_FREQ):
+    sig = np.asarray(sig, dtype=np.float64)
+    n = len(sig)
+    if n < 2:
+        return np.array([]), np.array([])
+    detrended = sig - np.mean(sig)
+    freqs = np.fft.rfftfreq(n, d=dt)
+    amps = (2.0 / n) * np.abs(np.fft.rfft(detrended))
+    mask = (freqs >= 0.05) & (freqs <= min(max_freq, 0.5 / dt))
+    return freqs[mask], amps[mask]
+
+
 def parse_case(file_path: Path) -> dict:
     stem = file_path.stem
     freq_match = re.search(r"F(\d+d\d+)", stem)
@@ -209,7 +234,9 @@ def parse_case(file_path: Path) -> dict:
     }
 
 
-def load_and_preprocess_surge_fx(file_path: Path, apply_filter: bool = True):
+def load_and_preprocess_surge_fx(
+    file_path: Path, apply_filter: bool = True, decimate_to_target: bool = ENABLE_DECIMATE
+):
     col_names = ["time", "displacement", "Fx", "Fy", "Fz", "Mx", "My", "Mz"]
     df = pd.read_csv(file_path, names=col_names, header=None)
 
@@ -242,7 +269,7 @@ def load_and_preprocess_surge_fx(file_path: Path, apply_filter: bool = True):
             fx = savgol_filter(fx, window_length=win_len, polyorder=SG_POLYORDER, deriv=0)
 
     # Anti-aliasing guard before integer decimation (essential for savgol, harmless for butterworth)
-    if ENABLE_DECIMATE and TARGET_FS is not None and fs > TARGET_FS * 1.05:
+    if decimate_to_target and TARGET_FS is not None and fs > TARGET_FS * 1.05:
         q = max(1, int(round(fs / TARGET_FS)))
         if q > 1:
             aa_cutoff = min(FILTER_CUTOFF if apply_filter else 0.4 * (fs / q), 0.45 * (fs / q))
@@ -299,6 +326,22 @@ class SurgeThrustFullSeqLSTM(nn.Module):
         self.fc1 = nn.Linear(hidden_dim, dense1_dim)
         self.act1 = nn.Tanh()
         self.fc_out = nn.Linear(dense1_dim, output_dim)
+        self._init_gulliver_weights()
+
+    def _init_gulliver_weights(self):
+        hidden_size = self.lstm.hidden_size
+        for name, param in self.lstm.named_parameters():
+            if "weight_ih" in name:
+                nn.init.xavier_uniform_(param.data)
+            elif "weight_hh" in name:
+                nn.init.orthogonal_(param.data)
+            elif "bias" in name:
+                nn.init.zeros_(param.data)
+                param.data[hidden_size : 2 * hidden_size].fill_(1.0)
+        nn.init.xavier_uniform_(self.fc1.weight)
+        nn.init.zeros_(self.fc1.bias)
+        nn.init.xavier_uniform_(self.fc_out.weight)
+        nn.init.zeros_(self.fc_out.bias)
 
     def forward(self, x, states=None):
         seq_out, states = self.lstm(x, states)
@@ -326,33 +369,49 @@ def predict_chunked(model: nn.Module, X_cpu: torch.Tensor, chunk_size: int = EVA
     return torch.cat(preds, dim=0)
 
 
-def rollout_full_sequence_run(
+def rollout_full_sequence_run_with_warmup(
     model: nn.Module,
     inp_scaled: np.ndarray,
     targ_scaled: np.ndarray,
     mean_y: np.ndarray,
     std_y: np.ndarray,
+    dt: float,
     rollout_stride: int = 1,
     warmup_skip: int = ROLLOUT_WARMUP_SKIP,
+    prefix_warmup_sec: float = ROLLOUT_PREFIX_WARMUP_SEC,
 ):
     T = len(inp_scaled)
     if T < SEQ_LEN:
         return None
 
+    prefix_steps = min(max(0, int(round(prefix_warmup_sec / max(dt, 1e-6)))), max(0, T - 1))
+    if prefix_steps > 0:
+        prefix = inp_scaled[1 : prefix_steps + 1][::-1].copy()
+        if len(prefix) < prefix_steps:
+            prefix = np.pad(prefix, ((prefix_steps - len(prefix), 0), (0, 0)), mode="edge")
+        inp_pad = np.vstack([prefix, inp_scaled]).astype(np.float32)
+    else:
+        inp_pad = inp_scaled
+
+    T_pad = len(inp_pad)
     skip = min(max(warmup_skip, 0), SEQ_LEN - 1)
-    starts = np.arange(0, T - SEQ_LEN + 1, max(1, rollout_stride))
+    starts = np.arange(0, T_pad - SEQ_LEN + 1, max(1, rollout_stride))
     idx_mat = starts[:, None] + np.arange(SEQ_LEN)
-    X_seq = torch.from_numpy(inp_scaled[idx_mat])
+    X_seq = torch.from_numpy(inp_pad[idx_mat])
     pred_wins = predict_chunked(model, X_seq, chunk_size=EVAL_CHUNK_SIZE).numpy()[:, :, 0]
 
-    sum_preds = np.zeros(T, dtype=np.float64)
-    counts = np.zeros(T, dtype=np.float64)
+    sum_preds = np.zeros(T_pad, dtype=np.float64)
+    counts = np.zeros(T_pad, dtype=np.float64)
 
     for w_idx, s in enumerate(starts):
         sum_preds[s + skip : s + SEQ_LEN] += pred_wins[w_idx, skip:]
         counts[s + skip : s + SEQ_LEN] += 1.0
 
+    # Trim back to original [0, T)
+    sum_preds = sum_preds[prefix_steps : prefix_steps + T]
+    counts = counts[prefix_steps : prefix_steps + T]
     valid = counts > 0
+
     pred_norm = np.zeros(T, dtype=np.float32)
     pred_norm[valid] = (sum_preds[valid] / counts[valid]).astype(np.float32)
 
@@ -364,7 +423,194 @@ def rollout_full_sequence_run(
 
 
 # ==============================================================================
-# 3. MAIN PIPELINE (1-RUN SANITY CHECK OR TRAIN/VAL/TEST SPLIT)
+# 3. PLOTTING HELPERS
+# ==============================================================================
+def plot_convergence_profile(history: dict, out_dir: Path, param_str: str, save_plots: bool = True):
+    if not history or len(history.get("epoch", [])) == 0:
+        return None
+    epochs_arr = history["epoch"]
+    fig_conv, ax_conv = plt.subplots(figsize=(7.5, 4.0))
+    ax_conv.plot(epochs_arr, history["train_loss"], color="#0055d4", lw=1.6, label="Train MSE (Full-Seq)")
+    if "val_loss" in history and len(history["val_loss"]) == len(epochs_arr):
+        ax_conv.plot(epochs_arr, history["val_loss"], color="#d95f02", lw=1.4, linestyle="--", label="Val MSE (Full-Seq)")
+    ax_conv.set_xlabel("Epoch", fontsize=10, weight="normal")
+    ax_conv.set_ylabel("Loss (MSE, Normalized $\\Delta C_T$)", fontsize=10, weight="normal")
+    ax_conv.set_title(
+        f"LSTM Error Convergence Profile ({len(epochs_arr)} Epochs, Stride {STRIDE}, Seq {SEQ_LEN})",
+        fontsize=11,
+        weight="bold",
+    )
+    ax_conv.grid(True, linestyle=":", alpha=0.5)
+    ax_conv.legend(loc="upper right", fontsize=9)
+    fig_conv.tight_layout()
+    if save_plots:
+        out_path = out_dir / f"error_convergence_{param_str}.pdf"
+        fig_conv.savefig(out_path, format="pdf", bbox_inches="tight")
+        print(f"[+] Convergence plot saved to: {out_path.resolve()}")
+    return fig_conv
+
+
+def plot_input_channel_check(
+    case_name: str,
+    t_diag: np.ndarray,
+    raw_inp: np.ndarray,
+    scaled_inp: np.ndarray,
+    out_dir: Path,
+    param_str: str,
+    save_plots: bool = True,
+):
+    t_rel = t_diag - t_diag[0]
+    if DIAG_ZOOM_WINDOW is not None:
+        mask = (t_rel >= DIAG_ZOOM_WINDOW[0]) & (t_rel <= DIAG_ZOOM_WINDOW[1])
+        if not np.any(mask):
+            mask = slice(0, len(t_rel))
+    else:
+        mask = slice(0, len(t_rel))
+
+    fig_diag, axes_diag = plt.subplots(2, 2, figsize=(10.5, 5.2), sharex=True)
+    fig_diag.suptitle(
+        f"Input Channel Preprocessing & Scaling Verification ({param_str})",
+        fontsize=11,
+        weight="bold",
+        y=0.98,
+    )
+
+    axes_diag[0, 0].plot(t_rel[mask], raw_inp[mask, 0], color="navy", lw=1.1)
+    axes_diag[0, 0].set_ylabel(r"Raw $\xi(t)$ [-]", fontsize=9, weight="normal")
+    axes_diag[0, 0].set_title(f"Raw Input: {case_name}", fontsize=10, weight="bold")
+    axes_diag[0, 0].grid(True, linestyle=":", alpha=0.5)
+
+    axes_diag[0, 1].plot(t_rel[mask], scaled_inp[mask, 0], color="royalblue", lw=1.1)
+    axes_diag[0, 1].set_ylabel(r"Standardized $\tilde{\xi}(t)$ [-]", fontsize=9, weight="normal")
+    axes_diag[0, 1].set_title(r"Filtered & Standardized $\xi(t)$ ($\mu=0, \sigma=1$)", fontsize=10, weight="bold")
+    axes_diag[0, 1].grid(True, linestyle=":", alpha=0.5)
+
+    axes_diag[1, 0].plot(t_rel[mask], raw_inp[mask, 1], color="darkred", lw=1.1)
+    axes_diag[1, 0].set_ylabel(r"Raw $\epsilon(t)$ [-]", fontsize=9, weight="normal")
+    axes_diag[1, 0].set_xlabel("Relative Time [s]", fontsize=9, weight="normal")
+    axes_diag[1, 0].grid(True, linestyle=":", alpha=0.5)
+
+    axes_diag[1, 1].plot(t_rel[mask], scaled_inp[mask, 1], color="crimson", lw=1.1)
+    axes_diag[1, 1].set_ylabel(r"Standardized $\tilde{\epsilon}(t)$ [-]", fontsize=9, weight="normal")
+    axes_diag[1, 1].set_xlabel("Relative Time [s]", fontsize=9, weight="normal")
+    axes_diag[1, 1].grid(True, linestyle=":", alpha=0.5)
+
+    fig_diag.tight_layout()
+    if save_plots:
+        out_path = out_dir / f"input_channels_check_{param_str}.pdf"
+        fig_diag.savefig(out_path, format="pdf", bbox_inches="tight")
+        print(f"[+] Input verification plot saved to: {out_path.resolve()}")
+    return fig_diag
+
+
+def plot_result_spectrum(
+    case_meta: dict,
+    dt: float,
+    true_fx: np.ndarray,
+    pred_fx: np.ndarray,
+    nrmse: float,
+    out_dir: Path,
+    param_str: str,
+    save_plots: bool = True,
+):
+    max_f = min(MAX_SPECTRUM_FREQ, 0.5 / dt)
+    f_true, a_true = compute_discrete_fft_amplitude(true_fx, dt, max_freq=max_f)
+    f_pred, a_pred = compute_discrete_fft_amplitude(pred_fx, dt, max_freq=max_f)
+
+    fig, ax = plt.subplots(figsize=(8.2, 4.0))
+    ax.vlines(f_true, 0, a_true, color="black", alpha=0.65, linewidth=1.1, label="True $\\Delta F_x$")
+    ax.vlines(f_pred, 0, a_pred, color="crimson", alpha=0.88, linewidth=0.95, label="Pred $\\Delta F_x$")
+
+    f_ex = case_meta.get("frequency")
+    if f_ex is not None and f_ex <= max_f:
+        ax.axvline(f_ex, color="navy", linestyle="--", linewidth=0.9, alpha=0.75, label=f"$f_e$ ({f_ex:g} Hz)")
+    for f_ref, lbl in ((ROTOR_RPM / 60.0, "1P"), (3.0 * ROTOR_RPM / 60.0, "3P")):
+        if f_ref <= max_f:
+            ax.axvline(f_ref, color="gray", linestyle=":", linewidth=0.9, alpha=0.8, label=lbl)
+
+    ax.set_xlim(0.0, max_f)
+    ax.set_xlabel("Frequency [Hz]")
+    ax.set_ylabel("FFT Amplitude [N]")
+    ax.set_title(f"Rollout Spectrum — {case_meta['name']} (NRMSE={nrmse*100:.1f}%)")
+    ax.grid(True, linestyle=":", alpha=0.5)
+    ax.legend(loc="upper right", fontsize=8, framealpha=0.85)
+
+    fig.tight_layout()
+    if save_plots:
+        out_path = out_dir / f"spectrum_surge_fx_{case_meta['name']}_{param_str}.pdf"
+        fig.savefig(out_path, format="pdf", bbox_inches="tight")
+        print(f"[+] Result spectrum plot saved to: {out_path.resolve()}")
+    return fig
+
+
+def plot_before_after_timeseries_and_spectra(
+    case_meta: dict,
+    raw_time: np.ndarray,
+    raw_dt: float,
+    raw_targ_fx: np.ndarray,
+    proc_dt: float,
+    proc_true_fx: np.ndarray,
+    proc_pred_fx: np.ndarray,
+    out_dir: Path,
+    param_str: str,
+    save_plots: bool = True,
+):
+    fig, axes = plt.subplots(2, 2, figsize=(12.5, 6.8), sharex="col")
+    max_f_raw = min(MAX_SPECTRUM_FREQ, 0.5 / raw_dt)
+    max_f_proc = min(MAX_SPECTRUM_FREQ, 0.5 / proc_dt)
+
+    # Top row: BEFORE processing (raw)
+    n_raw = min(len(raw_targ_fx), max(1, int(round(BEFORE_AFTER_ZOOM_SEC / raw_dt))))
+    t_raw = (raw_time[:n_raw] - raw_time[0]) if len(raw_time) >= n_raw else np.arange(n_raw) * raw_dt
+    axes[0, 0].plot(t_raw, raw_targ_fx[:n_raw], color="0.35", lw=0.7, label="Raw $\\Delta F_x$")
+    axes[0, 0].set_ylabel("$\\Delta F_x$ [N]")
+    axes[0, 0].set_title(f"Before Processing — Time Series ({1.0 / raw_dt:.0f} Hz)")
+    axes[0, 0].grid(True, linestyle=":", alpha=0.5)
+    axes[0, 0].legend(loc="upper right", fontsize=8)
+
+    f_raw, a_raw = compute_discrete_fft_amplitude(raw_targ_fx, raw_dt, max_freq=max_f_raw)
+    axes[0, 1].vlines(f_raw, 0, a_raw, color="0.35", lw=0.9, label="Raw FFT")
+    axes[0, 1].set_xlim(0.0, max_f_raw)
+    axes[0, 1].set_ylabel("FFT Amp [N]")
+    axes[0, 1].set_title("Before Processing — Discrete FFT")
+    axes[0, 1].grid(True, linestyle=":", alpha=0.5)
+    axes[0, 1].legend(loc="upper right", fontsize=8)
+
+    # Bottom row: AFTER processing + rollout
+    n_proc = min(len(proc_true_fx), max(1, int(round(BEFORE_AFTER_ZOOM_SEC / proc_dt))))
+    t_proc = np.arange(n_proc) * proc_dt
+    axes[1, 0].plot(t_proc, proc_true_fx[:n_proc], color="black", alpha=0.65, lw=1.0, label="Filtered/Decimated True")
+    axes[1, 0].plot(t_proc, proc_pred_fx[:n_proc], color="crimson", lw=1.0, label="LSTM Pred")
+    axes[1, 0].set_xlabel("Relative Time [s]")
+    axes[1, 0].set_ylabel("$\\Delta F_x$ [N]")
+    axes[1, 0].set_title(f"After Processing — Time Series ({1.0 / proc_dt:.0f} Hz)")
+    axes[1, 0].grid(True, linestyle=":", alpha=0.5)
+    axes[1, 0].legend(loc="upper right", fontsize=8)
+
+    f_true, a_true = compute_discrete_fft_amplitude(proc_true_fx, proc_dt, max_freq=max_f_proc)
+    f_pred, a_pred = compute_discrete_fft_amplitude(proc_pred_fx, proc_dt, max_freq=max_f_proc)
+    axes[1, 1].vlines(f_true, 0, a_true, color="black", alpha=0.65, lw=1.0, label="True FFT")
+    axes[1, 1].vlines(f_pred, 0, a_pred, color="crimson", alpha=0.88, lw=0.85, label="Pred FFT")
+    for f_ref in (ROTOR_RPM / 60.0, 2.0 * ROTOR_RPM / 60.0, 3.0 * ROTOR_RPM / 60.0):
+        if f_ref <= max_f_proc:
+            axes[1, 1].axvline(f_ref, color="gray", linestyle=":", lw=0.8, alpha=0.75)
+    axes[1, 1].set_xlim(0.0, max_f_proc)
+    axes[1, 1].set_xlabel("Frequency [Hz]")
+    axes[1, 1].set_ylabel("FFT Amp [N]")
+    axes[1, 1].set_title("After Processing — Discrete FFT")
+    axes[1, 1].grid(True, linestyle=":", alpha=0.5)
+    axes[1, 1].legend(loc="upper right", fontsize=8)
+
+    fig.tight_layout()
+    if save_plots:
+        out_path = out_dir / f"before_after_fx_{case_meta['name']}_{param_str}.pdf"
+        fig.savefig(out_path, format="pdf", bbox_inches="tight")
+        print(f"[+] Before/after plot saved to: {out_path.resolve()}")
+    return fig
+
+
+# ==============================================================================
+# 4. MAIN PIPELINE (1-RUN SANITY CHECK OR TRAIN/VAL/TEST SPLIT)
 # ==============================================================================
 def main():
     if not DATA_FLAGS.get("surge_data", False) or not DATA_DIR.is_dir():
@@ -526,15 +772,15 @@ def main():
     train_nrmse_list = []
     first_tr_true, first_tr_pred = None, None
     for c in train_cases:
-        _, _, tr_inp, tr_targ = load_and_preprocess_surge_fx(c["path"], apply_filter=True)
-        res = rollout_full_sequence_run(
+        _, dt_tr, tr_inp, tr_targ = load_and_preprocess_surge_fx(c["path"], apply_filter=True)
+        res = rollout_full_sequence_run_with_warmup(
             model,
             (tr_inp - mean_x) / std_x,
             (tr_targ - mean_y) / std_y,
-            mean_y,
-            std_y,
+            dt=dt_tr,
             rollout_stride=rollout_step,
             warmup_skip=ROLLOUT_WARMUP_SKIP,
+            prefix_warmup_sec=ROLLOUT_PREFIX_WARMUP_SEC,
         )
         if res is not None:
             t_f, p_f, n_err = res
@@ -547,65 +793,122 @@ def main():
 
     # 2. Evaluate rollout on test/sanity run
     _, dt_te, te_inp, te_targ = load_and_preprocess_surge_fx(test_case["path"], apply_filter=True)
-    te_true, te_pred, te_nrmse = rollout_full_sequence_run(
+    te_inp_scaled = (te_inp - mean_x) / std_x
+    te_true, te_pred, te_nrmse = rollout_full_sequence_run_with_warmup(
         model,
-        (te_inp - mean_x) / std_x,
+        te_inp_scaled,
         (te_targ - mean_y) / std_y,
-        mean_y,
-        std_y,
+        dt=dt_te,
         rollout_stride=rollout_step,
         warmup_skip=ROLLOUT_WARMUP_SKIP,
+        prefix_warmup_sec=ROLLOUT_PREFIX_WARMUP_SEC,
     )
     print(f"[Test Rollout]  {test_case['name']:28s} | Fx NRMSE: {te_nrmse * 100:.2f}%")
 
-    # Loss plot
-    fig_loss, ax_l = plt.subplots(figsize=(7.5, 4.2))
-    ax_l.plot(history["epoch"], history["train_loss"], label="Train MSE (Full-Seq)")
-    ax_l.plot(history["epoch"], history["val_loss"], label="Val MSE (Full-Seq)")
-    ax_l.set_xlabel("Epoch")
-    ax_l.set_ylabel("MSE (Normalized $\\Delta C_T$)")
-    ax_l.set_title(f"Surge $F_x$ Full-Seq Convergence (SEQ_LEN={SEQ_LEN}, {win_sec:.3f}s @ {fs_val:.0f}Hz)")
-    ax_l.grid(True)
-    ax_l.legend()
-    if SAVE_PLOTS:
-        fig_loss.savefig(OUTPUT_DIR / "convergence_surge_fx_fullseq.pdf", format="pdf", bbox_inches="tight")
+    param_str = f"ep{len(history.get('epoch', [])) or EPOCHS}_stride{STRIDE}_seq{SEQ_LEN}"
+    figs_to_show = []
 
-    # Rollout plot over PLOT_DURATION_SEC
-    fig_r, (ax_tr, ax_te) = plt.subplots(2, 1, figsize=(9.0, 5.5), sharex=False)
-    n_show_tr = min(len(first_tr_true), max(1, int(round(PLOT_DURATION_SEC / dt_val))))
-    n_show_te = min(len(te_true), max(1, int(round(PLOT_DURATION_SEC / dt_te))))
-    t_axis_tr = np.arange(n_show_tr) * dt_val
-    t_axis_te = np.arange(n_show_te) * dt_te
+    if PLOT_CONVERGENCE:
+        fig_loss = plot_convergence_profile(history, OUTPUT_DIR, param_str, save_plots=SAVE_PLOTS)
+        if fig_loss is not None:
+            figs_to_show.append(fig_loss)
 
-    ax_tr.plot(t_axis_tr, first_tr_true[:n_show_tr], color="black", alpha=0.65,
-               label=f"Train True ({train_cases[0]['name']})")
-    ax_tr.plot(t_axis_tr, first_tr_pred[:n_show_tr], color="blue",
-               label=f"Train Pred (NRMSE={train_nrmse_list[0][1] * 100:.1f}%)")
-    ax_tr.set_ylabel("$\\Delta F_x$ [N]")
-    ax_tr.set_title("Training Run Full-Seq Rollout Check")
-    ax_tr.grid(True)
-    ax_tr.legend(loc="upper right")
+    if PLOT_ROLLOUT:
+        fig_r, (ax_tr, ax_te) = plt.subplots(2, 1, figsize=(9.5, 5.8), sharex=False)
+        n_show_tr = min(len(first_tr_true), max(1, int(round(PLOT_DURATION_SEC / dt_val))))
+        n_show_te = min(len(te_true), max(1, int(round(PLOT_DURATION_SEC / dt_te))))
+        t_axis_tr = np.arange(n_show_tr) * dt_val
+        t_axis_te = np.arange(n_show_te) * dt_te
 
-    ax_te.plot(t_axis_te, te_true[:n_show_te], color="black", alpha=0.65, label=f"Test True ({test_case['name']})")
-    ax_te.plot(t_axis_te, te_pred[:n_show_te], color="red", label=f"Test Pred (NRMSE={te_nrmse * 100:.1f}%)")
-    ax_te.set_xlabel("Relative Time [s]")
-    ax_te.set_ylabel("$\\Delta F_x$ [N]")
-    ax_te.set_title(f"Rollout ({test_case['name']})")
-    ax_te.grid(True)
-    ax_te.legend(loc="upper right")
-
-    if SAVE_PLOTS:
-        fig_r.savefig(
-            OUTPUT_DIR / f"rollout_surge_fx_fullseq_{test_case['name']}_seq{SEQ_LEN}.pdf",
-            format="pdf",
-            bbox_inches="tight",
+        ax_tr.plot(
+            t_axis_tr, first_tr_true[:n_show_tr], color="black", alpha=0.65,
+            label=f"Train True ({train_cases[0]['name']})"
         )
+        ax_tr.plot(
+            t_axis_tr, first_tr_pred[:n_show_tr], color="blue",
+            label=f"Train Pred (NRMSE={train_nrmse_list[0][1] * 100:.1f}%)"
+        )
+        ax_tr.set_ylabel("$\\Delta F_x$ [N]")
+        ax_tr.set_title("Training Run Full-Seq Rollout Check")
+        ax_tr.grid(True)
+        ax_tr.legend(loc="upper right")
+
+        ax_te.plot(
+            t_axis_te, te_true[:n_show_te], color="black", alpha=0.65,
+            label=f"Test True ({test_case['name']})"
+        )
+        ax_te.plot(
+            t_axis_te, te_pred[:n_show_te], color="red",
+            label=f"Test Pred (NRMSE={te_nrmse * 100:.1f}%)"
+        )
+        ax_te.set_xlabel("Relative Time [s]")
+        ax_te.set_ylabel("$\\Delta F_x$ [N]")
+        ax_te.set_title(f"Rollout ({test_case['name']})")
+        ax_te.grid(True)
+        ax_te.legend(loc="upper right")
+
+        if SAVE_PLOTS:
+            out_r = OUTPUT_DIR / f"rollout_surge_fx_fullseq_{test_case['name']}_{param_str}.pdf"
+            fig_r.savefig(out_r, format="pdf", bbox_inches="tight")
+            print(f"[+] Rollout plot saved to: {out_r.resolve()}")
+        figs_to_show.append(fig_r)
+
+    if PLOT_INPUT_CHECK:
+        t_diag, _, raw_diag_inp, _ = load_and_preprocess_surge_fx(
+            test_case["path"], apply_filter=False, decimate_to_target=ENABLE_DECIMATE
+        )
+        n_min = min(len(t_diag), len(raw_diag_inp), len(te_inp_scaled))
+        fig_diag = plot_input_channel_check(
+            case_name=test_case["name"],
+            t_diag=t_diag[:n_min],
+            raw_inp=raw_diag_inp[:n_min],
+            scaled_inp=te_inp_scaled[:n_min],
+            out_dir=OUTPUT_DIR,
+            param_str=param_str,
+            save_plots=SAVE_PLOTS,
+        )
+        if fig_diag is not None:
+            figs_to_show.append(fig_diag)
+
+    if PLOT_RESULT_SPECTRUM:
+        fig_spec = plot_result_spectrum(
+            case_meta=test_case,
+            dt=dt_te,
+            true_fx=te_true,
+            pred_fx=te_pred,
+            nrmse=te_nrmse,
+            out_dir=OUTPUT_DIR,
+            param_str=param_str,
+            save_plots=SAVE_PLOTS,
+        )
+        if fig_spec is not None:
+            figs_to_show.append(fig_spec)
+
+    if PLOT_BEFORE_AFTER_DIAG:
+        t_raw, dt_raw, _, raw_targ_full = load_and_preprocess_surge_fx(
+            test_case["path"], apply_filter=False, decimate_to_target=False
+        )
+        raw_fx_fluct = raw_targ_full[:, 0] * Q_DYN_THRUST
+        fig_ba = plot_before_after_timeseries_and_spectra(
+            case_meta=test_case,
+            raw_time=t_raw,
+            raw_dt=dt_raw,
+            raw_targ_fx=raw_fx_fluct,
+            proc_dt=dt_te,
+            proc_true_fx=te_true,
+            proc_pred_fx=te_pred,
+            out_dir=OUTPUT_DIR,
+            param_str=param_str,
+            save_plots=SAVE_PLOTS,
+        )
+        if fig_ba is not None:
+            figs_to_show.append(fig_ba)
 
     if SHOW_PLOTS:
         plt.show()
     else:
-        plt.close(fig_loss)
-        plt.close(fig_r)
+        for fg in figs_to_show:
+            plt.close(fg)
 
 
 if __name__ == "__main__":
