@@ -6,7 +6,6 @@ Baseline pipeline on pure surge runs using full-sequence targets:
 - Inputs: [xi(t), epsilon(t)] only (no My-derived azimuth features)
 - Target: Full-sequence C_T(t) of shape (N_sub, SEQ_LEN, 1) from zero-mean Fx fluctuations
 - Supports 1-run sanity check (train & rollout on the same run) or multi-run train/test split
-- Includes Gulliver-style LSTM initialization + prefix warm-up rollout to reduce early damping
 - Exports rollout, convergence, input-check, rollout spectrum, and before/after diagnostics
 """
 
@@ -114,11 +113,10 @@ TARGET_FS = 100.0        # Decimate to 100 Hz after zero-phase filtering (Nyquis
 # At 100 Hz (dt = 0.01 s), SEQ_LEN = 500 is 5.0 s.
 SEQ_LEN = 500
 STRIDE = 1
-SEQ_TRAN_SKIP = 25          # Initial steps inside each window skipped in loss (0 = all steps)
-ROLLOUT_WARMUP_SKIP = 25    # Initial steps inside each window skipped during rollout averaging
-ROLLOUT_PREFIX_WARMUP_SEC = 2.0  # Reflect-padded warm-up prefix before t = 0 during rollout
+SEQ_TRAN_SKIP = 10        # Initial steps inside each window skipped in loss (0 = all steps)
+ROLLOUT_WARMUP_SKIP = 10  # Initial steps inside each window skipped during rollout averaging
 SPLIT_RATIO = 0.80
-TEST_SELECTION = "last"     # "middle" or "last" (used when SINGLE_RUN_SANITY_CHECK = False)
+TEST_SELECTION = "last"  # "middle" or "last" (used when SINGLE_RUN_SANITY_CHECK = False)
 
 # Plot windows & spectrum settings
 PLOT_DURATION_SEC = 5.0
@@ -326,22 +324,6 @@ class SurgeThrustFullSeqLSTM(nn.Module):
         self.fc1 = nn.Linear(hidden_dim, dense1_dim)
         self.act1 = nn.Tanh()
         self.fc_out = nn.Linear(dense1_dim, output_dim)
-        self._init_gulliver_weights()
-
-    def _init_gulliver_weights(self):
-        hidden_size = self.lstm.hidden_size
-        for name, param in self.lstm.named_parameters():
-            if "weight_ih" in name:
-                nn.init.xavier_uniform_(param.data)
-            elif "weight_hh" in name:
-                nn.init.orthogonal_(param.data)
-            elif "bias" in name:
-                nn.init.zeros_(param.data)
-                param.data[hidden_size : 2 * hidden_size].fill_(1.0)
-        nn.init.xavier_uniform_(self.fc1.weight)
-        nn.init.zeros_(self.fc1.bias)
-        nn.init.xavier_uniform_(self.fc_out.weight)
-        nn.init.zeros_(self.fc_out.bias)
 
     def forward(self, x, states=None):
         seq_out, states = self.lstm(x, states)
@@ -369,49 +351,33 @@ def predict_chunked(model: nn.Module, X_cpu: torch.Tensor, chunk_size: int = EVA
     return torch.cat(preds, dim=0)
 
 
-def rollout_full_sequence_run_with_warmup(
+def rollout_full_sequence_run(
     model: nn.Module,
     inp_scaled: np.ndarray,
     targ_scaled: np.ndarray,
     mean_y: np.ndarray,
     std_y: np.ndarray,
-    dt: float,
     rollout_stride: int = 1,
     warmup_skip: int = ROLLOUT_WARMUP_SKIP,
-    prefix_warmup_sec: float = ROLLOUT_PREFIX_WARMUP_SEC,
 ):
     T = len(inp_scaled)
     if T < SEQ_LEN:
         return None
 
-    prefix_steps = min(max(0, int(round(prefix_warmup_sec / max(dt, 1e-6)))), max(0, T - 1))
-    if prefix_steps > 0:
-        prefix = inp_scaled[1 : prefix_steps + 1][::-1].copy()
-        if len(prefix) < prefix_steps:
-            prefix = np.pad(prefix, ((prefix_steps - len(prefix), 0), (0, 0)), mode="edge")
-        inp_pad = np.vstack([prefix, inp_scaled]).astype(np.float32)
-    else:
-        inp_pad = inp_scaled
-
-    T_pad = len(inp_pad)
     skip = min(max(warmup_skip, 0), SEQ_LEN - 1)
-    starts = np.arange(0, T_pad - SEQ_LEN + 1, max(1, rollout_stride))
+    starts = np.arange(0, T - SEQ_LEN + 1, max(1, rollout_stride))
     idx_mat = starts[:, None] + np.arange(SEQ_LEN)
-    X_seq = torch.from_numpy(inp_pad[idx_mat])
+    X_seq = torch.from_numpy(inp_scaled[idx_mat])
     pred_wins = predict_chunked(model, X_seq, chunk_size=EVAL_CHUNK_SIZE).numpy()[:, :, 0]
 
-    sum_preds = np.zeros(T_pad, dtype=np.float64)
-    counts = np.zeros(T_pad, dtype=np.float64)
+    sum_preds = np.zeros(T, dtype=np.float64)
+    counts = np.zeros(T, dtype=np.float64)
 
     for w_idx, s in enumerate(starts):
         sum_preds[s + skip : s + SEQ_LEN] += pred_wins[w_idx, skip:]
         counts[s + skip : s + SEQ_LEN] += 1.0
 
-    # Trim back to original [0, T)
-    sum_preds = sum_preds[prefix_steps : prefix_steps + T]
-    counts = counts[prefix_steps : prefix_steps + T]
     valid = counts > 0
-
     pred_norm = np.zeros(T, dtype=np.float32)
     pred_norm[valid] = (sum_preds[valid] / counts[valid]).astype(np.float32)
 
@@ -772,15 +738,15 @@ def main():
     train_nrmse_list = []
     first_tr_true, first_tr_pred = None, None
     for c in train_cases:
-        _, dt_tr, tr_inp, tr_targ = load_and_preprocess_surge_fx(c["path"], apply_filter=True)
-        res = rollout_full_sequence_run_with_warmup(
+        _, _, tr_inp, tr_targ = load_and_preprocess_surge_fx(c["path"], apply_filter=True)
+        res = rollout_full_sequence_run(
             model,
             (tr_inp - mean_x) / std_x,
             (tr_targ - mean_y) / std_y,
-            dt=dt_tr,
+            mean_y,
+            std_y,
             rollout_stride=rollout_step,
             warmup_skip=ROLLOUT_WARMUP_SKIP,
-            prefix_warmup_sec=ROLLOUT_PREFIX_WARMUP_SEC,
         )
         if res is not None:
             t_f, p_f, n_err = res
@@ -794,14 +760,14 @@ def main():
     # 2. Evaluate rollout on test/sanity run
     _, dt_te, te_inp, te_targ = load_and_preprocess_surge_fx(test_case["path"], apply_filter=True)
     te_inp_scaled = (te_inp - mean_x) / std_x
-    te_true, te_pred, te_nrmse = rollout_full_sequence_run_with_warmup(
+    te_true, te_pred, te_nrmse = rollout_full_sequence_run(
         model,
         te_inp_scaled,
         (te_targ - mean_y) / std_y,
-        dt=dt_te,
+        mean_y,
+        std_y,
         rollout_stride=rollout_step,
         warmup_skip=ROLLOUT_WARMUP_SKIP,
-        prefix_warmup_sec=ROLLOUT_PREFIX_WARMUP_SEC,
     )
     print(f"[Test Rollout]  {test_case['name']:28s} | Fx NRMSE: {te_nrmse * 100:.2f}%")
 
