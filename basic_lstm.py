@@ -65,9 +65,9 @@ DATA_FLAGS = {
 
 def resolve_surge_dir() -> Path:
     for candidate in (
-            EXPERIMENT_1_ROOT / "surge_data",
-            EXPERIMENT_1_ROOT / "motion_data" / "surge_data",
-            EXPERIMENT_1_ROOT / "surge" / "surge_data",
+        EXPERIMENT_1_ROOT / "surge_data",
+        EXPERIMENT_1_ROOT / "motion_data" / "surge_data",
+        EXPERIMENT_1_ROOT / "surge" / "surge_data",
     ):
         if candidate.is_dir():
             return candidate
@@ -78,7 +78,7 @@ DATA_DIR = resolve_surge_dir()
 
 # Reproducibility & execution flags
 SEED = 42
-DEVICE_OVERRIDE = None  # None -> auto ("cuda" if available else "cpu"), or "cpu" / "cuda"
+DEVICE_OVERRIDE = None   # None -> auto ("cuda" if available else "cpu"), or "cpu" / "cuda"
 FORCE_RETRAIN = True
 SAVE_MODELS = True
 SAVE_PLOTS = True
@@ -86,25 +86,28 @@ SHOW_PLOTS = True
 
 # 1-run sanity check mode: trains on ONE run and rolls out on that SAME run
 SINGLE_RUN_SANITY_CHECK = True
-SINGLE_RUN_NAME = None  # e.g. "surge_F0d5_A0d032", or None to pick the first screened surge run
+SINGLE_RUN_NAME = None   # e.g. "surge_F0d5_A0d032", or None to pick the first screened surge run
 
 # Run screening on epsilon = V_hub / U_inf
 INCLUDE_ALL_RUNS = False
 MIN_EPSILON = None
 MAX_EPSILON = 0.35
 
-# Filtering ("butterworth" or "savgol")
+# Filtering ("butterworth" or "savgol") + post-filter decimation
 FILTER_TYPE = "savgol"
 FILTER_CUTOFF = 20.0
 FILTER_ORDER = 2
 SG_POLYORDER = 3
 
+ENABLE_DECIMATE = True
+TARGET_FS = 100.0        # Decimate to 100 Hz after zero-phase filtering (Nyquist = 50 Hz)
+
 # Full-sequence windowing & split
-# At 2000 Hz (dt = 0.0005 s), SEQ_LEN = 2000 is 1.0 s.
-# Use STRIDE >= 10-20 if 2000 Hz + STRIDE=1 is too slow or uses too much RAM.
-SEQ_LEN = 2000
-STRIDE = 10
-SEQ_TRAN_SKIP = 20  # Initial steps inside each window skipped in loss (0 = all steps)
+# At 100 Hz (dt = 0.01 s), SEQ_LEN = 500 is 5.0 s.
+SEQ_LEN = 500
+STRIDE = 1
+SEQ_TRAN_SKIP = 10        # Initial steps inside each window skipped in loss (0 = all steps)
+ROLLOUT_WARMUP_SKIP = 10  # Initial steps inside each window skipped during rollout averaging
 SPLIT_RATIO = 0.80
 TEST_SELECTION = "middle"  # "middle" or "last" (used when SINGLE_RUN_SANITY_CHECK = False)
 
@@ -114,7 +117,7 @@ PLOT_DURATION_SEC = 5.0
 # Full-sequence 1-output LSTM architecture: (B, SEQ_LEN, 2) -> (B, SEQ_LEN, 1)
 INPUT_DIM = 2
 OUTPUT_DIM = 1
-NUM_LAYERS = 2
+NUM_LAYERS = 1
 HIDDEN_DIM = 64
 DENSE1_DIM = 32
 DROPOUT = 0.0
@@ -140,7 +143,8 @@ Q_DYN_THRUST = 0.5 * RHO_AIR * A_ROTOR * (U_INF ** 2)
 # Output directory under ...\Plots\<script_name>
 _mode_tag = "1run_sanity" if SINGLE_RUN_SANITY_CHECK else TEST_SELECTION
 _eps_tag = "all" if INCLUDE_ALL_RUNS else f"eps{MIN_EPSILON or 0:g}-{MAX_EPSILON or 'inf'}"
-_run_tag = f"surge_Fx_fullseq_seq{SEQ_LEN}_stride{STRIDE}_{FILTER_TYPE.lower()}_{_mode_tag}_{_eps_tag}"
+_fs_tag = f"fs{int(round(TARGET_FS))}" if ENABLE_DECIMATE else "fs_raw"
+_run_tag = f"surge_Fx_fullseq_{_fs_tag}_seq{SEQ_LEN}_stride{STRIDE}_{FILTER_TYPE.lower()}_{_mode_tag}_{_eps_tag}"
 OUTPUT_DIR = get_script_plot_dir(__file__) / _run_tag
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 MODEL_CHECKPOINT = OUTPUT_DIR / "best_surge_fx_fullseq_lstm.pt"
@@ -170,7 +174,7 @@ print(f"[+] Device: {DEVICE} | Output Dir: {OUTPUT_DIR}")
 
 
 def filter_signal_zero_phase(
-        sig: np.ndarray, fs: float, cutoff: float = FILTER_CUTOFF, order: int = FILTER_ORDER
+    sig: np.ndarray, fs: float, cutoff: float = FILTER_CUTOFF, order: int = FILTER_ORDER
 ) -> np.ndarray:
     nyq = 0.5 * fs
     normal_cutoff = min(cutoff / nyq, 0.99)
@@ -230,10 +234,6 @@ def load_and_preprocess_surge_fx(file_path: Path, apply_filter: bool = True):
         disp_filt = raw_disp
         disp_vel = np.gradient(raw_disp, dt)
 
-    xi = disp_filt / D_ROTOR
-    epsilon = disp_vel / U_INF
-    inputs = np.column_stack([xi, epsilon]).astype(np.float32)
-
     fx = df["Fx"].to_numpy(dtype=np.float32)
     if apply_filter:
         if FILTER_TYPE.lower() == "butterworth":
@@ -241,9 +241,28 @@ def load_and_preprocess_surge_fx(file_path: Path, apply_filter: bool = True):
         elif FILTER_TYPE.lower() == "savgol":
             fx = savgol_filter(fx, window_length=win_len, polyorder=SG_POLYORDER, deriv=0)
 
+    # Anti-aliasing guard before integer decimation (essential for savgol, harmless for butterworth)
+    if ENABLE_DECIMATE and TARGET_FS is not None and fs > TARGET_FS * 1.05:
+        q = max(1, int(round(fs / TARGET_FS)))
+        if q > 1:
+            aa_cutoff = min(FILTER_CUTOFF if apply_filter else 0.4 * (fs / q), 0.45 * (fs / q))
+            disp_filt = filter_signal_zero_phase(disp_filt, fs, cutoff=aa_cutoff, order=4)
+            disp_vel = filter_signal_zero_phase(disp_vel, fs, cutoff=aa_cutoff, order=4)
+            fx = filter_signal_zero_phase(fx, fs, cutoff=aa_cutoff, order=4)
+
+            time_arr = time_arr[::q]
+            disp_filt = disp_filt[::q]
+            disp_vel = disp_vel[::q]
+            fx = fx[::q]
+            dt = float(np.median(np.diff(time_arr)))
+
+    xi = disp_filt / D_ROTOR
+    epsilon = disp_vel / U_INF
+    inputs = np.column_stack([xi, epsilon]).astype(np.float32)
+
     # Zero-mean fluctuations to avoid session-to-session load-cell tare bias
     fx_fluct = fx - np.mean(fx)
-    c_t_fluct = (fx_fluct / Q_DYN_THRUST).astype(np.float32)[:, None]  # shape (T, 1)
+    c_t_fluct = (fx_fluct / Q_DYN_THRUST).astype(np.float32)[:, None]
     return time_arr, dt, inputs, c_t_fluct
 
 
@@ -261,13 +280,13 @@ class SubsequenceDataset(Dataset):
 
 class SurgeThrustFullSeqLSTM(nn.Module):
     def __init__(
-            self,
-            input_dim: int = INPUT_DIM,
-            hidden_dim: int = HIDDEN_DIM,
-            num_layers: int = NUM_LAYERS,
-            dense1_dim: int = DENSE1_DIM,
-            output_dim: int = OUTPUT_DIM,
-            dropout: float = DROPOUT,
+        self,
+        input_dim: int = INPUT_DIM,
+        hidden_dim: int = HIDDEN_DIM,
+        num_layers: int = NUM_LAYERS,
+        dense1_dim: int = DENSE1_DIM,
+        output_dim: int = OUTPUT_DIM,
+        dropout: float = DROPOUT,
     ):
         super().__init__()
         self.lstm = nn.LSTM(
@@ -284,7 +303,7 @@ class SurgeThrustFullSeqLSTM(nn.Module):
     def forward(self, x, states=None):
         seq_out, states = self.lstm(x, states)
         feat = self.act1(self.fc1(seq_out))
-        y_seq_pred = self.fc_out(feat)  # (B, L, output_dim)
+        y_seq_pred = self.fc_out(feat)
         return y_seq_pred, states
 
 
@@ -300,7 +319,7 @@ def predict_chunked(model: nn.Module, X_cpu: torch.Tensor, chunk_size: int = EVA
     preds = []
     with torch.no_grad():
         for i in range(0, X_cpu.size(0), chunk_size):
-            bx = X_cpu[i: i + chunk_size].to(DEVICE, non_blocking=True)
+            bx = X_cpu[i : i + chunk_size].to(DEVICE, non_blocking=True)
             out, _ = model(bx)
             preds.append(out.cpu())
             del bx, out
@@ -308,17 +327,19 @@ def predict_chunked(model: nn.Module, X_cpu: torch.Tensor, chunk_size: int = EVA
 
 
 def rollout_full_sequence_run(
-        model: nn.Module,
-        inp_scaled: np.ndarray,
-        targ_scaled: np.ndarray,
-        mean_y: np.ndarray,
-        std_y: np.ndarray,
-        rollout_stride: int = 1,
+    model: nn.Module,
+    inp_scaled: np.ndarray,
+    targ_scaled: np.ndarray,
+    mean_y: np.ndarray,
+    std_y: np.ndarray,
+    rollout_stride: int = 1,
+    warmup_skip: int = ROLLOUT_WARMUP_SKIP,
 ):
     T = len(inp_scaled)
     if T < SEQ_LEN:
         return None
 
+    skip = min(max(warmup_skip, 0), SEQ_LEN - 1)
     starts = np.arange(0, T - SEQ_LEN + 1, max(1, rollout_stride))
     idx_mat = starts[:, None] + np.arange(SEQ_LEN)
     X_seq = torch.from_numpy(inp_scaled[idx_mat])
@@ -328,8 +349,8 @@ def rollout_full_sequence_run(
     counts = np.zeros(T, dtype=np.float64)
 
     for w_idx, s in enumerate(starts):
-        sum_preds[s: s + SEQ_LEN] += pred_wins[w_idx]
-        counts[s: s + SEQ_LEN] += 1.0
+        sum_preds[s + skip : s + SEQ_LEN] += pred_wins[w_idx, skip:]
+        counts[s + skip : s + SEQ_LEN] += 1.0
 
     valid = counts > 0
     pred_norm = np.zeros(T, dtype=np.float32)
@@ -383,7 +404,6 @@ def main():
 
         _, dt, inp, targ = load_and_preprocess_surge_fx(chosen_case["path"], apply_filter=True)
         dt_ref = dt
-        # Train on full run for sanity check; evaluate loss on same run windows
         train_inps.append(inp)
         train_targs.append(targ)
         val_inps.append(inp)
@@ -412,7 +432,7 @@ def main():
             val_inps.append(inp[split_idx:])
             val_targs.append(targ[split_idx:])
 
-    dt_val = dt_ref if dt_ref is not None else 0.0005
+    dt_val = dt_ref if dt_ref is not None else 0.01
     fs_val = 1.0 / dt_val
     win_sec = SEQ_LEN * dt_val
     print(
@@ -429,6 +449,8 @@ def main():
     std_x = np.std(X_cat, axis=0) + 1e-8
     mean_y = np.mean(Y_cat, axis=0)
     std_y = np.std(Y_cat, axis=0) + 1e-8
+    print(f"[+] mean_x: {mean_x} | std_x: {std_x}")
+    print(f"[+] mean_y: {mean_y} | std_y: {std_y}")
 
     def make_fullseq_windows(inp_list, targ_list):
         xs, ys = [], []
@@ -442,6 +464,8 @@ def main():
             idx = starts[:, None] + np.arange(SEQ_LEN)
             xs.append(torch.from_numpy(xn[idx]))
             ys.append(torch.from_numpy(yn[idx]))
+        if not xs:
+            raise ValueError(f"No windows created: check SEQ_LEN={SEQ_LEN} against run lengths.")
         return torch.cat(xs, dim=0), torch.cat(ys, dim=0)
 
     X_tr, Y_tr = make_fullseq_windows(train_inps, train_targs)
@@ -510,6 +534,7 @@ def main():
             mean_y,
             std_y,
             rollout_stride=rollout_step,
+            warmup_skip=ROLLOUT_WARMUP_SKIP,
         )
         if res is not None:
             t_f, p_f, n_err = res
@@ -529,6 +554,7 @@ def main():
         mean_y,
         std_y,
         rollout_stride=rollout_step,
+        warmup_skip=ROLLOUT_WARMUP_SKIP,
     )
     print(f"[Test Rollout]  {test_case['name']:28s} | Fx NRMSE: {te_nrmse * 100:.2f}%")
 
