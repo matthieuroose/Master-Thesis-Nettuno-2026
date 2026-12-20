@@ -3,10 +3,11 @@ NETTUNO Experiment 1: Square-One Surge LSTM (Full-Sequence Target, 1 Output: Fx 
 FLOW Research Group - VUB / ULB (BRUFACE)
 
 Baseline pipeline on pure surge runs using full-sequence targets:
-- Inputs: [xi(t), epsilon(t)] only (no My-derived azimuth features)
+- Inputs: [xi(t), epsilon(t)] + optional sin(2*pi*f_e*t) excitation clock
 - Target: Full-sequence C_T(t) of shape (N_sub, SEQ_LEN, 1) from zero-mean Fx fluctuations
-- Supports 1-run sanity check (train & rollout on the same run) or multi-run train/test split
-- Exports rollout, convergence, input-check, rollout spectrum, and before/after diagnostics
+- Supports 1-run sanity check, 2-run train -> 1-run test mode, or multi-run train/test split
+- Exports rollout (full + fixed/adaptive post-warmup 5s window), convergence, input-check,
+  rollout spectrum, and before/after diagnostics
 """
 
 import os
@@ -91,9 +92,30 @@ PLOT_INPUT_CHECK = True
 PLOT_RESULT_SPECTRUM = True
 PLOT_BEFORE_AFTER_DIAG = True
 
-# 1-run sanity check mode: trains on ONE run and rolls out on that SAME run
-SINGLE_RUN_SANITY_CHECK = True
-SINGLE_RUN_NAME = None   # e.g. "surge_F0d5_A0d032", or None to pick the first screened surge run
+# Training/evaluation run mode:
+# - SINGLE_RUN_SANITY_CHECK=True: trains & rolls out on ONE run
+# - TWO_RUN_TRAIN_ONE_TEST=True (when SINGLE_RUN_SANITY_CHECK=False): trains on 2 runs, tests on 1 run
+# - Both False: multi-run train/val/test split
+SINGLE_RUN_SANITY_CHECK = False
+TWO_RUN_TRAIN_ONE_TEST = True
+
+SINGLE_RUN_NAME = None                                         # Used when SINGLE_RUN_SANITY_CHECK=True
+TRAIN_RUN_NAMES = ["surge_F1d0_A0d032", "surge_F1d0_A0d048"]   # Same-frequency 1.0 Hz baseline pair
+TEST_RUN_NAME = None                                           # e.g. "surge_F2d0_A0d048", or None to auto-pick
+TRAIN_VAL_RUN_SPLIT = 0.85                                     # Fraction of the 2 train runs used for train vs. val
+
+# Optional excitation sine input: sin(2 * pi * f_e * t)
+INCLUDE_EXCITATION_SINE = True
+EARLY_SPLIT_SEC = 1.5
+
+# Post-warmup comparison window (after initial damping settles)
+USE_FIXED_WARMUP_WINDOW = True
+FIXED_WARMUP_SEC = 5.0           # Start comparison window at 5.0 s when USE_FIXED_WARMUP_WINDOW=True
+ENABLE_ADAPTIVE_STEADY_WINDOW = True
+STEADY_SMOOTH_SEC = 0.50         # Rolling RMS window used to judge local stabilization
+STEADY_HOLD_SEC = 0.50           # Must stay below threshold for this duration to lock t_steady
+STEADY_ERR_FRAC_OF_RANGE = 0.12  # Local rolling RMSE <= fraction * (max-min of true_fx)
+POST_WARMUP_WINDOW_SEC = 5.0     # Length of the post-warmup comparison window
 
 # Run screening on epsilon = V_hub / U_inf
 INCLUDE_ALL_RUNS = False
@@ -116,7 +138,7 @@ STRIDE = 1
 SEQ_TRAN_SKIP = 10        # Initial steps inside each window skipped in loss (0 = all steps)
 ROLLOUT_WARMUP_SKIP = 10  # Initial steps inside each window skipped during rollout averaging
 SPLIT_RATIO = 0.80
-TEST_SELECTION = "last"  # "middle" or "last" (used when SINGLE_RUN_SANITY_CHECK = False)
+TEST_SELECTION = "middle"  # "middle" or "last" (used in multi-run split mode)
 
 # Plot windows & spectrum settings
 PLOT_DURATION_SEC = 5.0
@@ -125,13 +147,13 @@ BEFORE_AFTER_ZOOM_SEC = 5.0
 MAX_SPECTRUM_FREQ = 25.0
 ROTOR_RPM = 240.0
 
-# Full-sequence 1-output LSTM architecture: (B, SEQ_LEN, 2) -> (B, SEQ_LEN, 1)
-INPUT_DIM = 2
+# Full-sequence 1-output LSTM architecture: (B, SEQ_LEN, INPUT_DIM) -> (B, SEQ_LEN, 1)
+INPUT_DIM = 3 if INCLUDE_EXCITATION_SINE else 2
 OUTPUT_DIM = 1
-NUM_LAYERS = 1
+NUM_LAYERS = 2          # Set to 1 in a separate run to compare against this 2L baseline
 HIDDEN_DIM = 64
 DENSE1_DIM = 32
-DROPOUT = 0.0
+DROPOUT = 0.05
 
 # Training & VRAM-safe evaluation hyperparameters
 EPOCHS = 1000
@@ -152,10 +174,25 @@ A_ROTOR = np.pi * (R_ROTOR ** 2)
 Q_DYN_THRUST = 0.5 * RHO_AIR * A_ROTOR * (U_INF ** 2)
 
 # Output directory under ...\Plots\<script_name>
-_mode_tag = "1run_sanity" if SINGLE_RUN_SANITY_CHECK else TEST_SELECTION
+if SINGLE_RUN_SANITY_CHECK:
+    _mode_tag = "1run_sanity"
+elif TWO_RUN_TRAIN_ONE_TEST:
+    _mode_tag = "2train_1test"
+else:
+    _mode_tag = TEST_SELECTION
 _eps_tag = "all" if INCLUDE_ALL_RUNS else f"eps{MIN_EPSILON or 0:g}-{MAX_EPSILON or 'inf'}"
 _fs_tag = f"fs{int(round(TARGET_FS))}" if ENABLE_DECIMATE else "fs_raw"
-_run_tag = f"surge_Fx_fullseq_{_fs_tag}_seq{SEQ_LEN}_stride{STRIDE}_{FILTER_TYPE.lower()}_{_mode_tag}_{_eps_tag}"
+_sin_tag = "sin2pif" if INCLUDE_EXCITATION_SINE else "nosin"
+_win_tag = f"fixed{FIXED_WARMUP_SEC:g}s" if USE_FIXED_WARMUP_WINDOW else "adapt"
+_test_tag = TEST_RUN_NAME if TEST_RUN_NAME else "auto"
+_run_tag = (
+    f"surge_Fx_fullseq_{_fs_tag}_seq{SEQ_LEN}_stride{STRIDE}_"
+    f"{FILTER_TYPE.lower()}_{NUM_LAYERS}L_{_sin_tag}_{_win_tag}_{_mode_tag}_{_eps_tag}_train1Hz_test_{_test_tag}"
+)
+_run_tag = (
+    f"surge_Fx_fullseq_{_fs_tag}_seq{SEQ_LEN}_stride{STRIDE}_"
+    f"{FILTER_TYPE.lower()}_{NUM_LAYERS}L_{_sin_tag}_{_win_tag}_{_mode_tag}_{_eps_tag}_1.0Hz"
+)
 OUTPUT_DIR = get_script_plot_dir(__file__) / _run_tag
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 MODEL_CHECKPOINT = OUTPUT_DIR / "best_surge_fx_fullseq_lstm.pt"
@@ -233,7 +270,10 @@ def parse_case(file_path: Path) -> dict:
 
 
 def load_and_preprocess_surge_fx(
-    file_path: Path, apply_filter: bool = True, decimate_to_target: bool = ENABLE_DECIMATE
+    file_path: Path,
+    apply_filter: bool = True,
+    decimate_to_target: bool = ENABLE_DECIMATE,
+    excitation_freq: float | None = None,
 ):
     col_names = ["time", "displacement", "Fx", "Fy", "Fz", "Mx", "My", "Mz"]
     df = pd.read_csv(file_path, names=col_names, header=None)
@@ -283,12 +323,96 @@ def load_and_preprocess_surge_fx(
 
     xi = disp_filt / D_ROTOR
     epsilon = disp_vel / U_INF
-    inputs = np.column_stack([xi, epsilon]).astype(np.float32)
+
+    if INCLUDE_EXCITATION_SINE:
+        t_rel = (time_arr - time_arr[0]).astype(np.float64)
+        f_e = float(excitation_freq) if excitation_freq is not None else 0.0
+        sin_fe = np.sin(2.0 * np.pi * f_e * t_rel).astype(np.float32)
+        inputs = np.column_stack([xi, epsilon, sin_fe]).astype(np.float32)
+    else:
+        inputs = np.column_stack([xi, epsilon]).astype(np.float32)
 
     # Zero-mean fluctuations to avoid session-to-session load-cell tare bias
     fx_fluct = fx - np.mean(fx)
     c_t_fluct = (fx_fluct / Q_DYN_THRUST).astype(np.float32)[:, None]
     return time_arr, dt, inputs, c_t_fluct
+
+
+def compute_early_late_nrmse(true_fx: np.ndarray, pred_fx: np.ndarray, dt: float, split_sec: float = EARLY_SPLIT_SEC):
+    n_early = min(len(true_fx), max(1, int(round(split_sec / max(dt, 1e-8)))))
+    denom = max(float(np.max(true_fx) - np.min(true_fx)), 1e-8)
+    early_rmse = float(np.sqrt(np.mean((true_fx[:n_early] - pred_fx[:n_early]) ** 2)))
+    if n_early < len(true_fx):
+        late_rmse = float(np.sqrt(np.mean((true_fx[n_early:] - pred_fx[n_early:]) ** 2)))
+        late_nrmse = late_rmse / denom
+    else:
+        late_nrmse = float("nan")
+    return early_rmse / denom, late_nrmse
+
+
+def find_steady_window_start(
+    true_fx: np.ndarray,
+    pred_fx: np.ndarray,
+    dt: float,
+    smooth_sec: float = STEADY_SMOOTH_SEC,
+    hold_sec: float = STEADY_HOLD_SEC,
+    err_frac: float = STEADY_ERR_FRAC_OF_RANGE,
+    window_sec: float = POST_WARMUP_WINDOW_SEC,
+):
+    """Finds the first index where rolling RMSE stays below threshold for hold_sec,
+    then returns (start_idx, end_idx, locked_flag, rolling_rmse_n).
+    """
+    n = len(true_fx)
+    win_n = min(n, max(1, int(round(window_sec / max(dt, 1e-8)))))
+    smooth_n = min(n, max(1, int(round(smooth_sec / max(dt, 1e-8)))))
+    hold_n = min(n, max(1, int(round(hold_sec / max(dt, 1e-8)))))
+
+    sq_err = (true_fx.astype(np.float64) - pred_fx.astype(np.float64)) ** 2
+    kernel = np.ones(smooth_n, dtype=np.float64) / smooth_n
+    rolling_rmse = np.sqrt(np.convolve(sq_err, kernel, mode="same"))
+
+    denom = max(float(np.max(true_fx) - np.min(true_fx)), 1e-8)
+    rolling_nrmse = rolling_rmse / denom
+
+    below = rolling_nrmse <= err_frac
+    locked_idx = None
+    run_len = 0
+    max_start = max(0, n - win_n)
+
+    for i in range(n):
+        run_len = (run_len + 1) if below[i] else 0
+        if run_len >= hold_n:
+            cand = i - hold_n + 1
+            if cand <= max_start:
+                locked_idx = cand
+                break
+
+    if locked_idx is not None:
+        return locked_idx, locked_idx + win_n, True, rolling_nrmse
+
+    fallback_start = max(0, n - win_n)
+    return fallback_start, fallback_start + win_n, False, rolling_nrmse
+
+
+def slice_fixed_warmup_window(
+    true_fx: np.ndarray,
+    pred_fx: np.ndarray,
+    dt: float,
+    warmup_sec: float = FIXED_WARMUP_SEC,
+    window_sec: float = POST_WARMUP_WINDOW_SEC,
+):
+    n = len(true_fx)
+    win_n = min(n, max(1, int(round(window_sec / max(dt, 1e-8)))))
+    start_idx = min(max(0, int(round(warmup_sec / max(dt, 1e-8)))), max(0, n - win_n))
+    end_idx = min(n, start_idx + win_n)
+    t_win = np.arange(end_idx - start_idx) * dt + (start_idx * dt)
+    win_nrmse = compute_window_nrmse(true_fx[start_idx:end_idx], pred_fx[start_idx:end_idx])
+    return start_idx, end_idx, t_win, win_nrmse
+
+
+def compute_window_nrmse(true_sub: np.ndarray, pred_sub: np.ndarray) -> float:
+    denom = max(float(np.max(true_sub) - np.min(true_sub)), 1e-8)
+    return float(np.sqrt(np.mean((true_sub - pred_sub) ** 2)) / denom)
 
 
 class SubsequenceDataset(Dataset):
@@ -525,7 +649,6 @@ def plot_before_after_timeseries_and_spectra(
     max_f_raw = min(MAX_SPECTRUM_FREQ, 0.5 / raw_dt)
     max_f_proc = min(MAX_SPECTRUM_FREQ, 0.5 / proc_dt)
 
-    # Top row: BEFORE processing (raw)
     n_raw = min(len(raw_targ_fx), max(1, int(round(BEFORE_AFTER_ZOOM_SEC / raw_dt))))
     t_raw = (raw_time[:n_raw] - raw_time[0]) if len(raw_time) >= n_raw else np.arange(n_raw) * raw_dt
     axes[0, 0].plot(t_raw, raw_targ_fx[:n_raw], color="0.35", lw=0.7, label="Raw $\\Delta F_x$")
@@ -542,7 +665,6 @@ def plot_before_after_timeseries_and_spectra(
     axes[0, 1].grid(True, linestyle=":", alpha=0.5)
     axes[0, 1].legend(loc="upper right", fontsize=8)
 
-    # Bottom row: AFTER processing + rollout
     n_proc = min(len(proc_true_fx), max(1, int(round(BEFORE_AFTER_ZOOM_SEC / proc_dt))))
     t_proc = np.arange(n_proc) * proc_dt
     axes[1, 0].plot(t_proc, proc_true_fx[:n_proc], color="black", alpha=0.65, lw=1.0, label="Filtered/Decimated True")
@@ -575,8 +697,115 @@ def plot_before_after_timeseries_and_spectra(
     return fig
 
 
+def plot_rollout_with_steady_window(
+    train_name: str,
+    tr_true: np.ndarray,
+    tr_pred: np.ndarray,
+    tr_nrmse: float,
+    dt_tr: float,
+    test_name: str,
+    te_true: np.ndarray,
+    te_pred: np.ndarray,
+    te_nrmse: float,
+    dt_te: float,
+    out_dir: Path,
+    param_str: str,
+    save_plots: bool = True,
+):
+    """Left: full start (0..PLOT_DURATION_SEC) to inspect damping.
+    Right: fixed post-warmup window (default 5.0-10.0s) or adaptive steady window.
+    """
+    fig, axes = plt.subplots(2, 2, figsize=(12.5, 6.8), sharex=False)
+
+    # --- Train full start ---
+    n_tr_full = min(len(tr_true), max(1, int(round(PLOT_DURATION_SEC / dt_tr))))
+    t_tr_full = np.arange(n_tr_full) * dt_tr
+    axes[0, 0].plot(t_tr_full, tr_true[:n_tr_full], color="black", alpha=0.65, lw=1.0, label="True")
+    axes[0, 0].plot(t_tr_full, tr_pred[:n_tr_full], color="blue", lw=1.0, label=f"Pred (full {tr_nrmse*100:.1f}%)")
+    axes[0, 0].set_ylabel("$\\Delta F_x$ [N]")
+    axes[0, 0].set_title(f"Train Start (0–{PLOT_DURATION_SEC:g}s): {train_name}")
+    axes[0, 0].grid(True, linestyle=":", alpha=0.5)
+    axes[0, 0].legend(loc="upper right", fontsize=8)
+
+    # --- Train post-warmup window ---
+    if USE_FIXED_WARMUP_WINDOW:
+        s_tr, e_tr, t_tr_win, tr_win_nrmse = slice_fixed_warmup_window(tr_true, tr_pred, dt_tr)
+        locked_tr, roll_tr_peak = True, float("nan")
+    elif ENABLE_ADAPTIVE_STEADY_WINDOW:
+        s_tr, e_tr, locked_tr, roll_tr = find_steady_window_start(tr_true, tr_pred, dt_tr)
+        t_tr_win = np.arange(e_tr - s_tr) * dt_tr + (s_tr * dt_tr)
+        tr_win_nrmse = compute_window_nrmse(tr_true[s_tr:e_tr], tr_pred[s_tr:e_tr])
+        roll_tr_peak = float(np.max(roll_tr) * 100.0)
+    else:
+        s_tr, e_tr, t_tr_win, tr_win_nrmse = slice_fixed_warmup_window(tr_true, tr_pred, dt_tr, warmup_sec=0.0)
+        locked_tr, roll_tr_peak = False, float("nan")
+
+    axes[0, 1].plot(t_tr_win, tr_true[s_tr:e_tr], color="black", alpha=0.65, lw=1.0, label="True")
+    axes[0, 1].plot(t_tr_win, tr_pred[s_tr:e_tr], color="blue", lw=1.0, label=f"Pred ({tr_win_nrmse*100:.1f}%)")
+    axes[0, 1].set_title(f"Train Post-Warmup Window ({s_tr*dt_tr:.1f}–{e_tr*dt_tr:.1f}s)")
+    axes[0, 1].grid(True, linestyle=":", alpha=0.5)
+    axes[0, 1].legend(loc="upper right", fontsize=8)
+
+    # --- Test full start ---
+    n_te_full = min(len(te_true), max(1, int(round(PLOT_DURATION_SEC / dt_te))))
+    t_te_full = np.arange(n_te_full) * dt_te
+    if USE_FIXED_WARMUP_WINDOW:
+        s_te, e_te, t_te_win, te_win_nrmse = slice_fixed_warmup_window(te_true, te_pred, dt_te)
+        locked_te, roll_te_peak = True, float("nan")
+    elif ENABLE_ADAPTIVE_STEADY_WINDOW:
+        s_te, e_te, locked_te, roll_te = find_steady_window_start(te_true, te_pred, dt_te)
+        t_te_win = np.arange(e_te - s_te) * dt_te + (s_te * dt_te)
+        te_win_nrmse = compute_window_nrmse(te_true[s_te:e_te], te_pred[s_te:e_te])
+        roll_te_peak = float(np.max(roll_te) * 100.0)
+    else:
+        s_te, e_te, t_te_win, te_win_nrmse = slice_fixed_warmup_window(te_true, te_pred, dt_te, warmup_sec=0.0)
+        locked_te, roll_te_peak = False, float("nan")
+
+    axes[1, 0].plot(t_te_full, te_true[:n_te_full], color="black", alpha=0.65, lw=1.0, label="True")
+    axes[1, 0].plot(t_te_full, te_pred[:n_te_full], color="red", lw=1.0, label=f"Pred (full {te_nrmse*100:.1f}%)")
+    if not USE_FIXED_WARMUP_WINDOW and s_te < n_te_full:
+        axes[1, 0].axvline(s_te * dt_te, color="darkgreen", linestyle="--", lw=1.2, label="Steady lock")
+    axes[1, 0].set_xlabel("Relative Time [s]")
+    axes[1, 0].set_ylabel("$\\Delta F_x$ [N]")
+    axes[1, 0].set_title(f"Test Start (0–{PLOT_DURATION_SEC:g}s): {test_name}")
+    axes[1, 0].grid(True, linestyle=":", alpha=0.5)
+    axes[1, 0].legend(loc="upper right", fontsize=8)
+
+    # --- Test post-warmup window ---
+    axes[1, 1].plot(t_te_win, te_true[s_te:e_te], color="black", alpha=0.65, lw=1.0, label="True")
+    axes[1, 1].plot(t_te_win, te_pred[s_te:e_te], color="red", lw=1.0, label=f"Pred ({te_win_nrmse*100:.1f}%)")
+    axes[1, 1].set_xlabel("Relative Time [s]")
+    axes[1, 1].set_title(f"Test Post-Warmup Window ({s_te*dt_te:.1f}–{e_te*dt_te:.1f}s)")
+    axes[1, 1].grid(True, linestyle=":", alpha=0.5)
+    axes[1, 1].legend(loc="upper right", fontsize=8)
+
+    print(
+        f"[Post-Warmup Window] Train {train_name}: {s_tr*dt_tr:.2f}–{e_tr*dt_tr:.2f}s | "
+        f"win NRMSE={tr_win_nrmse*100:.2f}% (fixed={USE_FIXED_WARMUP_WINDOW}, locked={locked_tr}, peak_roll={roll_tr_peak:.1f}%)"
+    )
+    print(
+        f"[Post-Warmup Window] Test  {test_name}: {s_te*dt_te:.2f}–{e_te*dt_te:.2f}s | "
+        f"win NRMSE={te_win_nrmse*100:.2f}% (fixed={USE_FIXED_WARMUP_WINDOW}, locked={locked_te}, peak_roll={roll_te_peak:.1f}%)"
+    )
+
+    fig.tight_layout()
+    if save_plots:
+        out_path = out_dir / f"rollout_surge_fx_fullseq_{test_name}_{param_str}.pdf"
+        fig.savefig(out_path, format="pdf", bbox_inches="tight")
+        print(f"[+] Rollout plot saved to: {out_path.resolve()}")
+    return fig
+
+
+def _select_case_by_name(cases: list, requested_name: str, label: str) -> dict:
+    matches = [c for c in cases if c["name"] == requested_name]
+    if not matches:
+        available = [c["name"] for c in cases]
+        raise ValueError(f"{label} '{requested_name}' not found. Available: {available}")
+    return matches[0]
+
+
 # ==============================================================================
-# 4. MAIN PIPELINE (1-RUN SANITY CHECK OR TRAIN/VAL/TEST SPLIT)
+# 4. MAIN PIPELINE (1-RUN SANITY, 2-TRAIN/1-TEST, OR MULTI-RUN SPLIT)
 # ==============================================================================
 def main():
     if not DATA_FLAGS.get("surge_data", False) or not DATA_DIR.is_dir():
@@ -603,24 +832,73 @@ def main():
     dt_ref = None
 
     if SINGLE_RUN_SANITY_CHECK:
-        if SINGLE_RUN_NAME is not None:
-            matches = [c for c in surge_cases if c["name"] == SINGLE_RUN_NAME]
-            if not matches:
-                raise ValueError(f"SINGLE_RUN_NAME '{SINGLE_RUN_NAME}' not found in screened surge runs.")
-            chosen_case = matches[0]
-        else:
-            chosen_case = surge_cases[0]
-
+        chosen_case = (
+            _select_case_by_name(surge_cases, SINGLE_RUN_NAME, "SINGLE_RUN_NAME")
+            if SINGLE_RUN_NAME is not None
+            else surge_cases[0]
+        )
         train_cases = [chosen_case]
         test_case = chosen_case
 
-        _, dt, inp, targ = load_and_preprocess_surge_fx(chosen_case["path"], apply_filter=True)
+        _, dt, inp, targ = load_and_preprocess_surge_fx(
+            chosen_case["path"], apply_filter=True, excitation_freq=chosen_case["frequency"]
+        )
         dt_ref = dt
         train_inps.append(inp)
         train_targs.append(targ)
         val_inps.append(inp)
         val_targs.append(targ)
         print(f"[!] 1-RUN SANITY CHECK ACTIVE: training & evaluating on SAME run '{chosen_case['name']}'")
+
+    elif TWO_RUN_TRAIN_ONE_TEST:
+        if len(surge_cases) < 3:
+            raise ValueError(f"Need at least 3 screened surge runs for 2-train / 1-test, got {len(surge_cases)}.")
+
+        explicit_train_names = [n for n in TRAIN_RUN_NAMES if n is not None]
+        if len(explicit_train_names) == 2:
+            train_cases = [
+                _select_case_by_name(surge_cases, explicit_train_names[0], "TRAIN_RUN_NAMES[0]"),
+                _select_case_by_name(surge_cases, explicit_train_names[1], "TRAIN_RUN_NAMES[1]"),
+            ]
+            if train_cases[0]["name"] == train_cases[1]["name"]:
+                raise ValueError("TRAIN_RUN_NAMES must contain two distinct runs.")
+            used_names = {c["name"] for c in train_cases}
+            remaining = [c for c in surge_cases if c["name"] not in used_names]
+            if not remaining:
+                raise ValueError("No remaining surge run available for testing.")
+            test_case = (
+                _select_case_by_name(remaining, TEST_RUN_NAME, "TEST_RUN_NAME")
+                if TEST_RUN_NAME is not None
+                else remaining[-1]
+            )
+        elif len(explicit_train_names) == 0:
+            if TEST_RUN_NAME is not None:
+                test_case = _select_case_by_name(surge_cases, TEST_RUN_NAME, "TEST_RUN_NAME")
+                remaining = [c for c in surge_cases if c["name"] != test_case["name"]]
+                if len(remaining) < 2:
+                    raise ValueError("Need at least 2 other surge runs for training.")
+                train_cases = [remaining[0], remaining[-1]]
+            else:
+                train_cases = [surge_cases[0], surge_cases[len(surge_cases) // 2]]
+                used_names = {c["name"] for c in train_cases}
+                test_case = next(c for c in reversed(surge_cases) if c["name"] not in used_names)
+        else:
+            raise ValueError("Set both entries in TRAIN_RUN_NAMES or leave both as None for automatic selection.")
+
+        for c in train_cases:
+            _, dt, inp, targ = load_and_preprocess_surge_fx(
+                c["path"], apply_filter=True, excitation_freq=c["frequency"]
+            )
+            if dt_ref is None:
+                dt_ref = dt
+            split_idx = int(len(inp) * TRAIN_VAL_RUN_SPLIT)
+            train_inps.append(inp[:split_idx])
+            train_targs.append(targ[:split_idx])
+            val_inps.append(inp[split_idx:])
+            val_targs.append(targ[split_idx:])
+
+        print(f"[+] 2-RUN TRAIN / 1-RUN TEST ACTIVE: train={[c['name'] for c in train_cases]} | test='{test_case['name']}'")
+
     else:
         if len(surge_cases) < 2:
             raise ValueError("Need at least 2 surge runs for train/test split.")
@@ -635,7 +913,9 @@ def main():
         train_cases = [c for i, c in enumerate(surge_cases) if i != test_idx]
 
         for c in train_cases:
-            _, dt, inp, targ = load_and_preprocess_surge_fx(c["path"], apply_filter=True)
+            _, dt, inp, targ = load_and_preprocess_surge_fx(
+                c["path"], apply_filter=True, excitation_freq=c["frequency"]
+            )
             if dt_ref is None:
                 dt_ref = dt
             split_idx = int(len(inp) * SPLIT_RATIO)
@@ -649,7 +929,7 @@ def main():
     win_sec = SEQ_LEN * dt_val
     print(
         f"[+] fs = {fs_val:.1f} Hz (dt = {dt_val:.6f} s) | SEQ_LEN = {SEQ_LEN} -> window = {win_sec:.4f} s | "
-        f"cycles: {win_sec * 0.5:.3f} @ 0.5Hz, {win_sec * 1.0:.3f} @ 1.0Hz, {win_sec * 2.0:.3f} @ 2.0Hz"
+        f"INPUT_DIM = {INPUT_DIM} (sin(2*pi*f*t)={'ON' if INCLUDE_EXCITATION_SINE else 'OFF'}) | {NUM_LAYERS}L"
     )
     print(f"[+] Full-sequence target shape per sample: ({SEQ_LEN}, {OUTPUT_DIM}) | Loss skip: {SEQ_TRAN_SKIP}")
     print(f"[+] Train runs ({len(train_cases)}): {[c['name'] for c in train_cases]}")
@@ -734,11 +1014,13 @@ def main():
 
     rollout_step = max(1, STRIDE)
 
-    # 1. Verify fit on training run(s)
-    train_nrmse_list = []
+    # 1. Verify fit on training run(s) + early/late NRMSE split
+    train_rollouts = []
     first_tr_true, first_tr_pred = None, None
     for c in train_cases:
-        _, _, tr_inp, tr_targ = load_and_preprocess_surge_fx(c["path"], apply_filter=True)
+        _, dt_tr, tr_inp, tr_targ = load_and_preprocess_surge_fx(
+            c["path"], apply_filter=True, excitation_freq=c["frequency"]
+        )
         res = rollout_full_sequence_run(
             model,
             (tr_inp - mean_x) / std_x,
@@ -750,15 +1032,21 @@ def main():
         )
         if res is not None:
             t_f, p_f, n_err = res
-            train_nrmse_list.append((c["name"], n_err))
+            early_err, late_err = compute_early_late_nrmse(t_f, p_f, dt_tr, split_sec=EARLY_SPLIT_SEC)
+            train_rollouts.append((c["name"], t_f, p_f, n_err, early_err, late_err))
             if first_tr_true is None:
                 first_tr_true, first_tr_pred = t_f, p_f
 
-    for name, n_err in train_nrmse_list:
-        print(f"[Train Rollout] {name:28s} | Fx NRMSE: {n_err * 100:.2f}%")
+    for name, _, _, n_err, early_err, late_err in train_rollouts:
+        print(
+            f"[Train Rollout] {name:28s} | Fx NRMSE: {n_err * 100:.2f}% "
+            f"(early 0-{EARLY_SPLIT_SEC:g}s: {early_err * 100:.2f}% | late: {late_err * 100:.2f}%)"
+        )
 
-    # 2. Evaluate rollout on test/sanity run
-    _, dt_te, te_inp, te_targ = load_and_preprocess_surge_fx(test_case["path"], apply_filter=True)
+    # 2. Evaluate rollout on test run
+    _, dt_te, te_inp, te_targ = load_and_preprocess_surge_fx(
+        test_case["path"], apply_filter=True, excitation_freq=test_case["frequency"]
+    )
     te_inp_scaled = (te_inp - mean_x) / std_x
     te_true, te_pred, te_nrmse = rollout_full_sequence_run(
         model,
@@ -769,9 +1057,13 @@ def main():
         rollout_stride=rollout_step,
         warmup_skip=ROLLOUT_WARMUP_SKIP,
     )
-    print(f"[Test Rollout]  {test_case['name']:28s} | Fx NRMSE: {te_nrmse * 100:.2f}%")
+    te_early, te_late = compute_early_late_nrmse(te_true, te_pred, dt_te, split_sec=EARLY_SPLIT_SEC)
+    print(
+        f"[Test Rollout]  {test_case['name']:28s} | Fx NRMSE: {te_nrmse * 100:.2f}% "
+        f"(early 0-{EARLY_SPLIT_SEC:g}s: {te_early * 100:.2f}% | late: {te_late * 100:.2f}%)"
+    )
 
-    param_str = f"ep{len(history.get('epoch', [])) or EPOCHS}_stride{STRIDE}_seq{SEQ_LEN}"
+    param_str = f"{NUM_LAYERS}L_{_sin_tag}_{_win_tag}_ep{len(history.get('epoch', [])) or EPOCHS}_stride{STRIDE}_seq{SEQ_LEN}"
     figs_to_show = []
 
     if PLOT_CONVERGENCE:
@@ -780,48 +1072,29 @@ def main():
             figs_to_show.append(fig_loss)
 
     if PLOT_ROLLOUT:
-        fig_r, (ax_tr, ax_te) = plt.subplots(2, 1, figsize=(9.5, 5.8), sharex=False)
-        n_show_tr = min(len(first_tr_true), max(1, int(round(PLOT_DURATION_SEC / dt_val))))
-        n_show_te = min(len(te_true), max(1, int(round(PLOT_DURATION_SEC / dt_te))))
-        t_axis_tr = np.arange(n_show_tr) * dt_val
-        t_axis_te = np.arange(n_show_te) * dt_te
-
-        ax_tr.plot(
-            t_axis_tr, first_tr_true[:n_show_tr], color="black", alpha=0.65,
-            label=f"Train True ({train_cases[0]['name']})"
+        fig_r = plot_rollout_with_steady_window(
+            train_name=train_cases[0]["name"],
+            tr_true=first_tr_true,
+            tr_pred=first_tr_pred,
+            tr_nrmse=train_rollouts[0][3],
+            dt_tr=dt_val,
+            test_name=test_case["name"],
+            te_true=te_true,
+            te_pred=te_pred,
+            te_nrmse=te_nrmse,
+            dt_te=dt_te,
+            out_dir=OUTPUT_DIR,
+            param_str=param_str,
+            save_plots=SAVE_PLOTS,
         )
-        ax_tr.plot(
-            t_axis_tr, first_tr_pred[:n_show_tr], color="blue",
-            label=f"Train Pred (NRMSE={train_nrmse_list[0][1] * 100:.1f}%)"
-        )
-        ax_tr.set_ylabel("$\\Delta F_x$ [N]")
-        ax_tr.set_title("Training Run Full-Seq Rollout Check")
-        ax_tr.grid(True)
-        ax_tr.legend(loc="upper right")
-
-        ax_te.plot(
-            t_axis_te, te_true[:n_show_te], color="black", alpha=0.65,
-            label=f"Test True ({test_case['name']})"
-        )
-        ax_te.plot(
-            t_axis_te, te_pred[:n_show_te], color="red",
-            label=f"Test Pred (NRMSE={te_nrmse * 100:.1f}%)"
-        )
-        ax_te.set_xlabel("Relative Time [s]")
-        ax_te.set_ylabel("$\\Delta F_x$ [N]")
-        ax_te.set_title(f"Rollout ({test_case['name']})")
-        ax_te.grid(True)
-        ax_te.legend(loc="upper right")
-
-        if SAVE_PLOTS:
-            out_r = OUTPUT_DIR / f"rollout_surge_fx_fullseq_{test_case['name']}_{param_str}.pdf"
-            fig_r.savefig(out_r, format="pdf", bbox_inches="tight")
-            print(f"[+] Rollout plot saved to: {out_r.resolve()}")
         figs_to_show.append(fig_r)
 
     if PLOT_INPUT_CHECK:
         t_diag, _, raw_diag_inp, _ = load_and_preprocess_surge_fx(
-            test_case["path"], apply_filter=False, decimate_to_target=ENABLE_DECIMATE
+            test_case["path"],
+            apply_filter=False,
+            decimate_to_target=ENABLE_DECIMATE,
+            excitation_freq=test_case["frequency"],
         )
         n_min = min(len(t_diag), len(raw_diag_inp), len(te_inp_scaled))
         fig_diag = plot_input_channel_check(
@@ -852,7 +1125,10 @@ def main():
 
     if PLOT_BEFORE_AFTER_DIAG:
         t_raw, dt_raw, _, raw_targ_full = load_and_preprocess_surge_fx(
-            test_case["path"], apply_filter=False, decimate_to_target=False
+            test_case["path"],
+            apply_filter=False,
+            decimate_to_target=False,
+            excitation_freq=test_case["frequency"],
         )
         raw_fx_fluct = raw_targ_full[:, 0] * Q_DYN_THRUST
         fig_ba = plot_before_after_timeseries_and_spectra(
