@@ -100,9 +100,9 @@ SINGLE_RUN_SANITY_CHECK = False
 TWO_RUN_TRAIN_ONE_TEST = True
 
 SINGLE_RUN_NAME = None                                         # Used when SINGLE_RUN_SANITY_CHECK=True
-TRAIN_RUN_NAMES = ["surge_F1d0_A0d032", "surge_F1d0_A0d048"]   # Same-frequency 1.0 Hz baseline pair
-TEST_RUN_NAME = None                                           # e.g. "surge_F2d0_A0d048", or None to auto-pick
-TRAIN_VAL_RUN_SPLIT = 0.85                                     # Fraction of the 2 train runs used for train vs. val
+TRAIN_RUN_NAMES = ["surge_F1d0_A0d016", "surge_F1d0_A0d048"]   # Same-frequency 1.0 Hz bracketed pair
+TEST_RUN_NAME = "surge_F1d0_A0d032"                            # e.g. "surge_F2d0_A0d048", or None to auto-pick
+TRAIN_VAL_RUN_SPLIT = 0.75                                     # Fraction of each train run used for train vs. val
 
 # Optional excitation sine input: sin(2 * pi * f_e * t)
 INCLUDE_EXCITATION_SINE = True
@@ -188,10 +188,6 @@ _test_tag = TEST_RUN_NAME if TEST_RUN_NAME else "auto"
 _run_tag = (
     f"surge_Fx_fullseq_{_fs_tag}_seq{SEQ_LEN}_stride{STRIDE}_"
     f"{FILTER_TYPE.lower()}_{NUM_LAYERS}L_{_sin_tag}_{_win_tag}_{_mode_tag}_{_eps_tag}_train1Hz_test_{_test_tag}"
-)
-_run_tag = (
-    f"surge_Fx_fullseq_{_fs_tag}_seq{SEQ_LEN}_stride{STRIDE}_"
-    f"{FILTER_TYPE.lower()}_{NUM_LAYERS}L_{_sin_tag}_{_win_tag}_{_mode_tag}_{_eps_tag}_1.0Hz"
 )
 OUTPUT_DIR = get_script_plot_dir(__file__) / _run_tag
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -522,7 +518,19 @@ def plot_convergence_profile(history: dict, out_dir: Path, param_str: str, save_
     fig_conv, ax_conv = plt.subplots(figsize=(7.5, 4.0))
     ax_conv.plot(epochs_arr, history["train_loss"], color="#0055d4", lw=1.6, label="Train MSE (Full-Seq)")
     if "val_loss" in history and len(history["val_loss"]) == len(epochs_arr):
-        ax_conv.plot(epochs_arr, history["val_loss"], color="#d95f02", lw=1.4, linestyle="--", label="Val MSE (Full-Seq)")
+        ax_conv.plot(epochs_arr, history["val_loss"], color="#d95f02", lw=1.4, linestyle="--", label="Val MSE (Pooled)")
+    val_by_run = history.get("val_loss_by_run", {})
+    palette = ["#2b8cbe", "#756bb1", "#31a354", "#e7298a"]
+    for idx, (run_name, vals) in enumerate(val_by_run.items()):
+        if len(vals) == len(epochs_arr):
+            ax_conv.plot(
+                epochs_arr,
+                vals,
+                lw=1.15,
+                alpha=0.85,
+                color=palette[idx % len(palette)],
+                label=f"Val MSE ({run_name})",
+            )
     ax_conv.set_xlabel("Epoch", fontsize=10, weight="normal")
     ax_conv.set_ylabel("Loss (MSE, Normalized $\\Delta C_T$)", fontsize=10, weight="normal")
     ax_conv.set_title(
@@ -531,7 +539,7 @@ def plot_convergence_profile(history: dict, out_dir: Path, param_str: str, save_
         weight="bold",
     )
     ax_conv.grid(True, linestyle=":", alpha=0.5)
-    ax_conv.legend(loc="upper right", fontsize=9)
+    ax_conv.legend(loc="upper right", fontsize=8)
     fig_conv.tight_layout()
     if save_plots:
         out_path = out_dir / f"error_convergence_{param_str}.pdf"
@@ -829,6 +837,7 @@ def main():
         raise ValueError("No surge runs found after screening.")
 
     train_inps, train_targs, val_inps, val_targs = [], [], [], []
+    val_case_names = []
     dt_ref = None
 
     if SINGLE_RUN_SANITY_CHECK:
@@ -848,6 +857,7 @@ def main():
         train_targs.append(targ)
         val_inps.append(inp)
         val_targs.append(targ)
+        val_case_names.append(chosen_case["name"])
         print(f"[!] 1-RUN SANITY CHECK ACTIVE: training & evaluating on SAME run '{chosen_case['name']}'")
 
     elif TWO_RUN_TRAIN_ONE_TEST:
@@ -896,6 +906,7 @@ def main():
             train_targs.append(targ[:split_idx])
             val_inps.append(inp[split_idx:])
             val_targs.append(targ[split_idx:])
+            val_case_names.append(c["name"])
 
         print(f"[+] 2-RUN TRAIN / 1-RUN TEST ACTIVE: train={[c['name'] for c in train_cases]} | test='{test_case['name']}'")
 
@@ -923,6 +934,7 @@ def main():
             train_targs.append(targ[:split_idx])
             val_inps.append(inp[split_idx:])
             val_targs.append(targ[split_idx:])
+            val_case_names.append(c["name"])
 
     dt_val = dt_ref if dt_ref is not None else 0.01
     fs_val = 1.0 / dt_val
@@ -944,28 +956,56 @@ def main():
     print(f"[+] mean_x: {mean_x} | std_x: {std_x}")
     print(f"[+] mean_y: {mean_y} | std_y: {std_y}")
 
+    def make_single_run_windows(inp, targ):
+        xn = (inp - mean_x) / std_x
+        yn = (targ - mean_y) / std_y
+        n = len(xn)
+        if n < SEQ_LEN:
+            return None, None
+        starts = np.arange(0, n - SEQ_LEN + 1, STRIDE)
+        idx = starts[:, None] + np.arange(SEQ_LEN)
+        return torch.from_numpy(xn[idx]), torch.from_numpy(yn[idx])
+
     def make_fullseq_windows(inp_list, targ_list):
         xs, ys = [], []
         for inp, targ in zip(inp_list, targ_list):
-            xn = (inp - mean_x) / std_x
-            yn = (targ - mean_y) / std_y
-            n = len(xn)
-            if n < SEQ_LEN:
-                continue
-            starts = np.arange(0, n - SEQ_LEN + 1, STRIDE)
-            idx = starts[:, None] + np.arange(SEQ_LEN)
-            xs.append(torch.from_numpy(xn[idx]))
-            ys.append(torch.from_numpy(yn[idx]))
+            xw, yw = make_single_run_windows(inp, targ)
+            if xw is not None:
+                xs.append(xw)
+                ys.append(yw)
         if not xs:
             raise ValueError(f"No windows created: check SEQ_LEN={SEQ_LEN} against run lengths.")
         return torch.cat(xs, dim=0), torch.cat(ys, dim=0)
 
     X_tr, Y_tr = make_fullseq_windows(train_inps, train_targs)
-    X_va, Y_va = make_fullseq_windows(val_inps, val_targs)
+    val_runs = []
+    for run_name, v_inp, v_targ in zip(val_case_names, val_inps, val_targs):
+        xw, yw = make_single_run_windows(v_inp, v_targ)
+        if xw is not None:
+            val_runs.append((run_name, xw, yw))
+    if not val_runs:
+        raise ValueError(f"No validation windows created: check SEQ_LEN={SEQ_LEN} against val slice lengths.")
+
+    X_va = torch.cat([item[1] for item in val_runs], dim=0)
+    Y_va = torch.cat([item[2] for item in val_runs], dim=0)
+    print(
+        f"[+] Window counts -> X_tr: {X_tr.shape} | X_va (pooled): {X_va.shape} | "
+        f"per-run val: {[(name, int(xw.size(0))) for name, xw, _ in val_runs]}"
+    )
+
     train_loader = DataLoader(SubsequenceDataset(X_tr, Y_tr), batch_size=BATCH_SIZE, shuffle=True)
 
     model = SurgeThrustFullSeqLSTM().to(DEVICE)
-    history = {"epoch": [], "train_loss": [], "val_loss": []}
+    history = {
+        "epoch": [],
+        "train_loss": [],
+        "val_loss": [],
+        "val_loss_by_run": {name: [] for name, _, _ in val_runs},
+    }
+
+    best_ep = 0
+    best_val = float("inf")
+    best_per_run_val = {}
 
     if MODEL_CHECKPOINT.exists() and not FORCE_RETRAIN:
         model.load_state_dict(torch.load(MODEL_CHECKPOINT, map_location=DEVICE))
@@ -977,7 +1017,6 @@ def main():
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
             optimizer, mode="min", factor=LR_FACTOR, patience=LR_PATIENCE, min_lr=MIN_LR
         )
-        best_val = float("inf")
         for ep in range(1, EPOCHS + 1):
             model.train()
             tr_sum = 0.0
@@ -992,25 +1031,52 @@ def main():
                 tr_sum += loss.item() * bx.size(0)
 
             tr_loss = tr_sum / len(X_tr)
-            va_preds = predict_chunked(model, X_va, chunk_size=EVAL_CHUNK_SIZE)
-            va_loss = compute_seq_loss(criterion, va_preds, Y_va).item()
+            per_run_val = {}
+            va_weighted_sum = 0.0
+            va_total_n = 0
+            for run_name, xw, yw in val_runs:
+                run_preds = predict_chunked(model, xw, chunk_size=EVAL_CHUNK_SIZE)
+                run_loss = compute_seq_loss(criterion, run_preds, yw).item()
+                per_run_val[run_name] = run_loss
+                history["val_loss_by_run"][run_name].append(run_loss)
+                va_weighted_sum += run_loss * xw.size(0)
+                va_total_n += xw.size(0)
+
+            va_loss = va_weighted_sum / max(va_total_n, 1)
             scheduler.step(va_loss)
 
             history["epoch"].append(ep)
             history["train_loss"].append(tr_loss)
             history["val_loss"].append(va_loss)
 
-            if va_loss < best_val and SAVE_MODELS:
+            if va_loss < best_val:
                 best_val = va_loss
-                OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-                torch.save(model.state_dict(), MODEL_CHECKPOINT)
+                best_ep = ep
+                best_per_run_val = dict(per_run_val)
+                if SAVE_MODELS:
+                    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+                    torch.save(model.state_dict(), MODEL_CHECKPOINT)
 
             if ep == 1 or ep % 10 == 0 or ep == EPOCHS:
-                print(f"  Epoch [{ep:3d}/{EPOCHS}] | Train MSE: {tr_loss:.6f} | Val MSE: {va_loss:.6f}")
+                run_str = " | ".join(f"{k}: {v:.6f}" for k, v in per_run_val.items())
+                print(
+                    f"  Epoch [{ep:3d}/{EPOCHS}] | Train MSE: {tr_loss:.6f} | "
+                    f"Val MSE (pooled): {va_loss:.6f} | {run_str}"
+                )
 
+        history["best_epoch"] = best_ep
+        history["best_val_loss"] = best_val
+        history["best_val_loss_by_run"] = best_per_run_val
         if SAVE_MODELS:
             OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
             torch.save(history, HISTORY_CHECKPOINT)
+
+    if best_ep > 0:
+        best_run_str = ", ".join(f"{k}: {v:.6f}" for k, v in best_per_run_val.items())
+        print(f"[+] Best checkpoint saved at epoch {best_ep} | best Val MSE = {best_val:.6f} ({best_run_str})")
+    if history.get("val_loss_by_run"):
+        final_run_str = ", ".join(f"{k}: {v[-1]:.6f}" for k, v in history["val_loss_by_run"].items() if v)
+        print(f"[+] Final epoch per-run Val MSE -> {final_run_str}")
 
     rollout_step = max(1, STRIDE)
 
