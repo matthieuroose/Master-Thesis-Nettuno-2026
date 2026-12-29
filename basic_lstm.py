@@ -4,6 +4,8 @@ FLOW Research Group - VUB / ULB (BRUFACE)
 
 Baseline pipeline on pure surge runs using full-sequence targets:
 - Inputs: [xi(t), epsilon(t)] + optional sin(2*pi*f_e*t) excitation clock
+- Optional zero-leakage learnable rotor clock (NO My input!): shared f_1P + per-run phi_0_r
+    y_hat(t) = y_kin + sum_{k in H} [(a_k0 + da_k(feat))*sin(k*psi) + (b_k0 + db_k(feat))*cos(k*psi)]
 - Target: Full-sequence C_T(t) of shape (N_sub, SEQ_LEN, 1) from zero-mean Fx fluctuations
 - Supports 1-run sanity check, 2-run train -> 1-run test mode, or multi-run train/test split
 - Exports rollout (full + fixed/adaptive post-warmup 5s window), convergence, input-check,
@@ -82,6 +84,7 @@ SEED = 42
 DEVICE_OVERRIDE = None   # None -> auto ("cuda" if available else "cpu"), or "cpu" / "cuda"
 FORCE_RETRAIN = True
 SAVE_MODELS = True
+RELOAD_BEST_CHECKPOINT = False   # True reloads best Val MSE (model+clock); False keeps epoch-1000 weights
 SAVE_PLOTS = True
 SHOW_PLOTS = True
 
@@ -101,12 +104,22 @@ TWO_RUN_TRAIN_ONE_TEST = True
 
 SINGLE_RUN_NAME = None                                         # Used when SINGLE_RUN_SANITY_CHECK=True
 TRAIN_RUN_NAMES = ["surge_F1d0_A0d032", "surge_F1d0_A0d048"]   # Same-frequency 1.0 Hz baseline pair
-TEST_RUN_NAME = None                                           # e.g. "surge_F2d0_A0d048", or None to auto-pick
+TEST_RUN_NAME = None                                           # e.g. "surge_F1d0_A0d016", or None to auto-pick
 TRAIN_VAL_RUN_SPLIT = 0.85                                     # Fraction of the 2 train runs used for train vs. val
 
 # Optional excitation sine input: sin(2 * pi * f_e * t)
-INCLUDE_EXCITATION_SINE = True
+INCLUDE_EXCITATION_SINE = False
 EARLY_SPLIT_SEC = 1.5
+
+# Zero-leakage learnable rotor clock (NO My input; initialized strictly on train Fx)
+INCLUDE_ROTOR_CLOCK = True
+ROTOR_HARMONICS = (1, 2, 3)         # Drives 1P, 2P, 3P from one shared rotor angle
+GLOBAL_SHARED_F1P = True            # True: 1 shared f_1P (set False if mixing ~3.904 Hz & ~3.919 Hz sessions)
+CLOCK_F1P_SEARCH_BAND = (3.75, 4.10)
+CLOCK_LR_PHI = 1e-2                 # Per-run initial phase learning rate
+CLOCK_LR_F1P = 5e-5                 # Gentle LR so f_1P doesn't jump cycle aliases
+ROT_BASE_LR = 1e-2                  # Static 1P..HP harmonic carrier learning rate
+TEST_PHASE_LOCK_SEC = 5.0           # Strictly causal warm-up window for 1-scalar phi_0_test lock
 
 # Post-warmup comparison window (after initial damping settles)
 USE_FIXED_WARMUP_WINDOW = True
@@ -145,7 +158,7 @@ PLOT_DURATION_SEC = 5.0
 DIAG_ZOOM_WINDOW = (0.0, 5.0)       # None for full duration
 BEFORE_AFTER_ZOOM_SEC = 5.0
 MAX_SPECTRUM_FREQ = 25.0
-ROTOR_RPM = 240.0
+ROTOR_RPM = 240.0                   # Fallback reference if INCLUDE_ROTOR_CLOCK=False
 
 # Full-sequence 1-output LSTM architecture: (B, SEQ_LEN, INPUT_DIM) -> (B, SEQ_LEN, 1)
 INPUT_DIM = 3 if INCLUDE_EXCITATION_SINE else 2
@@ -173,25 +186,23 @@ RHO_AIR = 1.225
 A_ROTOR = np.pi * (R_ROTOR ** 2)
 Q_DYN_THRUST = 0.5 * RHO_AIR * A_ROTOR * (U_INF ** 2)
 
-# Output directory under ...\Plots\<script_name>
+# Output directory under ...\Plots\<script_name> (kept compact for Windows MAX_PATH)
 if SINGLE_RUN_SANITY_CHECK:
-    _mode_tag = "1run_sanity"
+    _mode_tag = "1r"
 elif TWO_RUN_TRAIN_ONE_TEST:
-    _mode_tag = "2train_1test"
+    _mode_tag = "2t1"
 else:
-    _mode_tag = TEST_SELECTION
-_eps_tag = "all" if INCLUDE_ALL_RUNS else f"eps{MIN_EPSILON or 0:g}-{MAX_EPSILON or 'inf'}"
-_fs_tag = f"fs{int(round(TARGET_FS))}" if ENABLE_DECIMATE else "fs_raw"
-_sin_tag = "sin2pif" if INCLUDE_EXCITATION_SINE else "nosin"
-_win_tag = f"fixed{FIXED_WARMUP_SEC:g}s" if USE_FIXED_WARMUP_WINDOW else "adapt"
-_test_tag = TEST_RUN_NAME if TEST_RUN_NAME else "auto"
+    _mode_tag = TEST_SELECTION[:3]
+_eps_tag = "all" if INCLUDE_ALL_RUNS else f"e{MIN_EPSILON or 0:g}-{MAX_EPSILON or 'inf'}"
+_fs_tag = f"f{int(round(TARGET_FS))}" if ENABLE_DECIMATE else "fr"
+_filt_tag = "sg" if FILTER_TYPE.lower() == "savgol" else "bw"
+_sin_tag = "sin" if INCLUDE_EXCITATION_SINE else "ns"
+_clk_tag = "ck" if INCLUDE_ROTOR_CLOCK else "nc"
+_win_tag = f"w{FIXED_WARMUP_SEC:g}" if USE_FIXED_WARMUP_WINDOW else "wa"
+_test_tag = (TEST_RUN_NAME or "auto").replace("surge_", "")
 _run_tag = (
-    f"surge_Fx_fullseq_{_fs_tag}_seq{SEQ_LEN}_stride{STRIDE}_"
-    f"{FILTER_TYPE.lower()}_{NUM_LAYERS}L_{_sin_tag}_{_win_tag}_{_mode_tag}_{_eps_tag}_train1Hz_test_{_test_tag}"
-)
-_run_tag = (
-    f"surge_Fx_fullseq_{_fs_tag}_seq{SEQ_LEN}_stride{STRIDE}_"
-    f"{FILTER_TYPE.lower()}_{NUM_LAYERS}L_{_sin_tag}_{_win_tag}_{_mode_tag}_{_eps_tag}_1.0Hz"
+    f"{_fs_tag}_q{SEQ_LEN}_s{STRIDE}_{_filt_tag}_"
+    f"{NUM_LAYERS}L_{_sin_tag}_{_clk_tag}_{_win_tag}_{_mode_tag}_{_eps_tag}_{_test_tag}"
 )
 OUTPUT_DIR = get_script_plot_dir(__file__) / _run_tag
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -338,6 +349,43 @@ def load_and_preprocess_surge_fx(
     return time_arr, dt, inputs, c_t_fluct
 
 
+def estimate_clock_init_from_fx(
+    t_list: list[np.ndarray],
+    targ_list: list[np.ndarray],
+    search_band: tuple[float, float] = CLOCK_F1P_SEARCH_BAND,
+    harmonics: tuple[int, ...] = ROTOR_HARMONICS,
+):
+    """Leak-free multi-harmonic GLRT 1P frequency & phase initializer on train Fx ONLY."""
+    prep, t_mids = [], []
+    for t_arr, targ in zip(t_list, targ_list):
+        t = t_arr.astype(np.float64)
+        tm = 0.5 * (t[0] + t[-1])
+        y = targ[:, 0].astype(np.float64) - np.mean(targ[:, 0])
+        w = np.hanning(len(y))
+        yw = y * (w / (np.mean(w) + 1e-12))
+        prep.append((t - tm, yw, len(y), float(np.var(y)) + 1e-12))
+        t_mids.append(float(tm))
+
+    def score_grid(freqs: np.ndarray) -> float:
+        best_f, best_s = float(freqs[0]), -1.0
+        for f in freqs:
+            s = 0.0
+            for dtm, yw, n, var_y in prep:
+                tot = sum(abs(2.0 * np.mean(yw * np.exp(-1j * 2.0 * np.pi * (h * f) * dtm))) ** 2 for h in harmonics)
+                s += n * (tot / var_y)
+            if s > best_s:
+                best_s, best_f = float(s), float(f)
+        return best_f
+
+    f_coarse = score_grid(np.arange(search_band[0], search_band[1], 0.001))
+    f_best = score_grid(np.arange(f_coarse - 0.003, f_coarse + 0.003, 0.00005))
+    phi_inits = [
+        float(np.angle(2.0 * np.mean(yw * np.exp(-1j * 2.0 * np.pi * f_best * dtm))))
+        for dtm, yw, _, _ in prep
+    ]
+    return f_best, t_mids, phi_inits
+
+
 def compute_early_late_nrmse(true_fx: np.ndarray, pred_fx: np.ndarray, dt: float, split_sec: float = EARLY_SPLIT_SEC):
     n_early = min(len(true_fx), max(1, int(round(split_sec / max(dt, 1e-8)))))
     denom = max(float(np.max(true_fx) - np.min(true_fx)), 1e-8)
@@ -416,15 +464,64 @@ def compute_window_nrmse(true_sub: np.ndarray, pred_sub: np.ndarray) -> float:
 
 
 class SubsequenceDataset(Dataset):
-    def __init__(self, X: torch.Tensor, Y: torch.Tensor):
+    def __init__(self, X: torch.Tensor, Y: torch.Tensor, T: torch.Tensor, R: torch.Tensor):
         self.X = X
         self.Y = Y
+        self.T = T
+        self.R = R
 
     def __len__(self):
         return self.X.size(0)
 
     def __getitem__(self, idx):
-        return self.X[idx], self.Y[idx]
+        return self.X[idx], self.Y[idx], self.T[idx], self.R[idx]
+
+
+class LearnableRotorClock(nn.Module):
+    """Constant-frequency trainable rotor clock: psi_r(t) = 2*pi*f_1P*(t - t_mid_r) + phi_0_r."""
+
+    def __init__(
+        self,
+        num_runs: int,
+        t_mids: list[float],
+        f_init: float = 3.919,
+        phi_inits: list[float] | None = None,
+        harmonics: tuple[int, ...] = ROTOR_HARMONICS,
+        shared_f1p: bool = GLOBAL_SHARED_F1P,
+    ):
+        super().__init__()
+        self.harmonics = tuple(harmonics)
+        self.shared_f1p = shared_f1p
+        self.register_buffer("t_mids", torch.tensor(t_mids, dtype=torch.float32))
+        self.f_1p = nn.Parameter(
+            torch.tensor([float(f_init)], dtype=torch.float32)
+            if shared_f1p
+            else torch.full((num_runs,), float(f_init), dtype=torch.float32)
+        )
+        init_p = phi_inits if phi_inits is not None else [0.0] * num_runs
+        self.phi_0 = nn.Parameter(torch.tensor(init_p, dtype=torch.float32))
+
+    def forward(
+        self,
+        t_rel: torch.Tensor,
+        run_id: torch.Tensor | None = None,
+        fixed_f1p: float | None = None,
+        fixed_phi0: float | None = None,
+        fixed_tmid: float | None = None,
+    ) -> torch.Tensor:
+        if fixed_f1p is not None and fixed_phi0 is not None:
+            tm = 0.0 if fixed_tmid is None else float(fixed_tmid)
+            psi = 2.0 * np.pi * float(fixed_f1p) * (t_rel - tm) + float(fixed_phi0)
+        else:
+            dt_mid = t_rel - self.t_mids[run_id].unsqueeze(1)
+            f = self.f_1p[0] if self.shared_f1p else self.f_1p[run_id].unsqueeze(1)
+            psi = 2.0 * np.pi * f * dt_mid + self.phi_0[run_id].unsqueeze(1)
+
+        feats = []
+        for h in self.harmonics:
+            feats.append(torch.sin(h * psi))
+            feats.append(torch.cos(h * psi))
+        return torch.stack(feats, dim=-1)
 
 
 class SurgeThrustFullSeqLSTM(nn.Module):
@@ -436,8 +533,15 @@ class SurgeThrustFullSeqLSTM(nn.Module):
         dense1_dim: int = DENSE1_DIM,
         output_dim: int = OUTPUT_DIM,
         dropout: float = DROPOUT,
+        use_rotor_clock: bool = INCLUDE_ROTOR_CLOCK,
+        harmonics: tuple[int, ...] = ROTOR_HARMONICS,
     ):
         super().__init__()
+        self.output_dim = output_dim
+        self.use_rotor_clock = use_rotor_clock
+        self.harmonics = tuple(harmonics)
+        n_harm_feats = 2 * len(self.harmonics)
+
         self.lstm = nn.LSTM(
             input_size=input_dim,
             hidden_size=hidden_dim,
@@ -449,11 +553,48 @@ class SurgeThrustFullSeqLSTM(nn.Module):
         self.act1 = nn.Tanh()
         self.fc_out = nn.Linear(dense1_dim, output_dim)
 
-    def forward(self, x, states=None):
+        if self.use_rotor_clock:
+            # rot_base learns static 1P..HP carrier; fc_rot adds motion-dependent modulation
+            self.rot_base = nn.Parameter(torch.zeros(output_dim, n_harm_feats))
+            self.fc_rot = nn.Linear(dense1_dim, output_dim * n_harm_feats)
+            nn.init.zeros_(self.fc_rot.weight)
+            nn.init.zeros_(self.fc_rot.bias)
+
+    def predict_components(self, x, states=None):
         seq_out, states = self.lstm(x, states)
         feat = self.act1(self.fc1(seq_out))
-        y_seq_pred = self.fc_out(feat)
-        return y_seq_pred, states
+        y_kin = self.fc_out(feat)
+        if not self.use_rotor_clock:
+            return y_kin, None, states
+        b, seq_l, _ = feat.shape
+        ab_dyn = self.fc_rot(feat).view(b, seq_l, self.output_dim, 2 * len(self.harmonics))
+        ab_total = self.rot_base.view(1, 1, self.output_dim, -1) + ab_dyn
+        return y_kin, ab_total, states
+
+    def forward(
+        self,
+        x,
+        clock: LearnableRotorClock | None = None,
+        t_rel: torch.Tensor | None = None,
+        run_id: torch.Tensor | None = None,
+        use_rotor_branch: bool = True,
+        fixed_f1p: float | None = None,
+        fixed_phi0: float | None = None,
+        fixed_tmid: float | None = None,
+        states=None,
+    ):
+        y_kin, ab_total, states = self.predict_components(x, states=states)
+        if self.use_rotor_clock and use_rotor_branch and clock is not None and t_rel is not None:
+            basis = clock(
+                t_rel,
+                run_id=run_id,
+                fixed_f1p=fixed_f1p,
+                fixed_phi0=fixed_phi0,
+                fixed_tmid=fixed_tmid,
+            )
+            y_rot = (ab_total * basis.unsqueeze(2)).sum(dim=-1)
+            return y_kin + y_rot, states
+        return y_kin, states
 
 
 def compute_seq_loss(criterion: nn.Module, preds: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
@@ -461,18 +602,75 @@ def compute_seq_loss(criterion: nn.Module, preds: torch.Tensor, targets: torch.T
     return criterion(preds[:, skip:, :], targets[:, skip:, :])
 
 
-def predict_chunked(model: nn.Module, X_cpu: torch.Tensor, chunk_size: int = EVAL_CHUNK_SIZE) -> torch.Tensor:
+def predict_chunked(
+    model: nn.Module,
+    X_cpu: torch.Tensor,
+    clock: LearnableRotorClock | None = None,
+    T_cpu: torch.Tensor | None = None,
+    R_cpu: torch.Tensor | None = None,
+    use_rotor_branch: bool = True,
+    fixed_f1p: float | None = None,
+    fixed_phi0: float | None = None,
+    fixed_tmid: float | None = None,
+    chunk_size: int = EVAL_CHUNK_SIZE,
+) -> torch.Tensor:
     model.eval()
+    if clock is not None:
+        clock.eval()
     if DEVICE.type == "cuda":
         torch.cuda.empty_cache()
     preds = []
     with torch.no_grad():
         for i in range(0, X_cpu.size(0), chunk_size):
             bx = X_cpu[i : i + chunk_size].to(DEVICE, non_blocking=True)
-            out, _ = model(bx)
+            bt = T_cpu[i : i + chunk_size].to(DEVICE, non_blocking=True) if T_cpu is not None else None
+            br = R_cpu[i : i + chunk_size].to(DEVICE, non_blocking=True) if R_cpu is not None else None
+            out, _ = model(
+                bx,
+                clock=clock,
+                t_rel=bt,
+                run_id=br,
+                use_rotor_branch=use_rotor_branch,
+                fixed_f1p=fixed_f1p,
+                fixed_phi0=fixed_phi0,
+                fixed_tmid=fixed_tmid,
+            )
             preds.append(out.cpu())
-            del bx, out
+            del bx, bt, br, out
     return torch.cat(preds, dim=0)
+
+
+def lock_test_phase_causal(
+    model: SurgeThrustFullSeqLSTM,
+    clock: LearnableRotorClock,
+    inp_scaled: np.ndarray,
+    targ_scaled: np.ndarray,
+    t_rel: np.ndarray,
+    dt: float,
+    lock_sec: float = TEST_PHASE_LOCK_SEC,
+):
+    """Strictly causal 1-scalar phi_0_test lock on first lock_sec seconds (f_1P & weights frozen)."""
+    model.eval()
+    clock.eval()
+    lock_n = min(len(inp_scaled), max(20, int(round(lock_sec / max(dt, 1e-8)))))
+    bx = torch.from_numpy(inp_scaled[:lock_n]).unsqueeze(0).to(DEVICE)
+    y_true = torch.from_numpy(targ_scaled[:lock_n]).unsqueeze(0).to(DEVICE)
+    t_lock = torch.from_numpy((t_rel[:lock_n] - t_rel[0]).astype(np.float32)).unsqueeze(0).to(DEVICE)
+    f_fixed = float(clock.f_1p.mean().item())
+
+    with torch.no_grad():
+        y_kin, ab_total, _ = model.predict_components(bx)
+        phis = torch.linspace(-np.pi, np.pi, 361, device=DEVICE)[:-1]
+        psi = 2.0 * np.pi * f_fixed * t_lock + phis.unsqueeze(1)
+        feats = []
+        for h in clock.harmonics:
+            feats.append(torch.sin(h * psi))
+            feats.append(torch.cos(h * psi))
+        basis = torch.stack(feats, dim=-1)
+        y_rot = (ab_total * basis.unsqueeze(2)).sum(dim=-1)
+        mse = ((y_kin + y_rot - y_true) ** 2).mean(dim=(1, 2))
+        best_phi = float(phis[torch.argmin(mse)].item())
+    return f_fixed, best_phi, lock_n * dt
 
 
 def rollout_full_sequence_run(
@@ -481,6 +679,13 @@ def rollout_full_sequence_run(
     targ_scaled: np.ndarray,
     mean_y: np.ndarray,
     std_y: np.ndarray,
+    t_rel: np.ndarray | None = None,
+    clock: LearnableRotorClock | None = None,
+    run_id_val: int | None = None,
+    use_rotor_branch: bool = True,
+    fixed_f1p: float | None = None,
+    fixed_phi0: float | None = None,
+    fixed_tmid: float | None = None,
     rollout_stride: int = 1,
     warmup_skip: int = ROLLOUT_WARMUP_SKIP,
 ):
@@ -492,7 +697,21 @@ def rollout_full_sequence_run(
     starts = np.arange(0, T - SEQ_LEN + 1, max(1, rollout_stride))
     idx_mat = starts[:, None] + np.arange(SEQ_LEN)
     X_seq = torch.from_numpy(inp_scaled[idx_mat])
-    pred_wins = predict_chunked(model, X_seq, chunk_size=EVAL_CHUNK_SIZE).numpy()[:, :, 0]
+    T_seq = torch.from_numpy(t_rel[idx_mat].astype(np.float32)) if t_rel is not None else None
+    R_seq = torch.full((len(starts),), int(run_id_val), dtype=torch.long) if run_id_val is not None else None
+
+    pred_wins = predict_chunked(
+        model,
+        X_seq,
+        clock=clock,
+        T_cpu=T_seq,
+        R_cpu=R_seq,
+        use_rotor_branch=use_rotor_branch,
+        fixed_f1p=fixed_f1p,
+        fixed_phi0=fixed_phi0,
+        fixed_tmid=fixed_tmid,
+        chunk_size=EVAL_CHUNK_SIZE,
+    ).numpy()[:, :, 0]
 
     sum_preds = np.zeros(T, dtype=np.float64)
     counts = np.zeros(T, dtype=np.float64)
@@ -523,6 +742,8 @@ def plot_convergence_profile(history: dict, out_dir: Path, param_str: str, save_
     ax_conv.plot(epochs_arr, history["train_loss"], color="#0055d4", lw=1.6, label="Train MSE (Full-Seq)")
     if "val_loss" in history and len(history["val_loss"]) == len(epochs_arr):
         ax_conv.plot(epochs_arr, history["val_loss"], color="#d95f02", lw=1.4, linestyle="--", label="Val MSE (Full-Seq)")
+    if (best_ep := history.get("best_epoch", 0)) > 0:
+        ax_conv.axvline(best_ep, color="0.35", linestyle=":", lw=1.2, label=f"Best ep {best_ep}")
     ax_conv.set_xlabel("Epoch", fontsize=10, weight="normal")
     ax_conv.set_ylabel("Loss (MSE, Normalized $\\Delta C_T$)", fontsize=10, weight="normal")
     ax_conv.set_title(
@@ -534,7 +755,7 @@ def plot_convergence_profile(history: dict, out_dir: Path, param_str: str, save_
     ax_conv.legend(loc="upper right", fontsize=9)
     fig_conv.tight_layout()
     if save_plots:
-        out_path = out_dir / f"error_convergence_{param_str}.pdf"
+        out_path = out_dir / f"convergence_{param_str}.pdf"
         fig_conv.savefig(out_path, format="pdf", bbox_inches="tight")
         print(f"[+] Convergence plot saved to: {out_path.resolve()}")
     return fig_conv
@@ -587,7 +808,7 @@ def plot_input_channel_check(
 
     fig_diag.tight_layout()
     if save_plots:
-        out_path = out_dir / f"input_channels_check_{param_str}.pdf"
+        out_path = out_dir / f"inputs_{param_str}.pdf"
         fig_diag.savefig(out_path, format="pdf", bbox_inches="tight")
         print(f"[+] Input verification plot saved to: {out_path.resolve()}")
     return fig_diag
@@ -601,6 +822,7 @@ def plot_result_spectrum(
     nrmse: float,
     out_dir: Path,
     param_str: str,
+    f_1p_ref: float | None = None,
     save_plots: bool = True,
 ):
     max_f = min(MAX_SPECTRUM_FREQ, 0.5 / dt)
@@ -614,9 +836,11 @@ def plot_result_spectrum(
     f_ex = case_meta.get("frequency")
     if f_ex is not None and f_ex <= max_f:
         ax.axvline(f_ex, color="navy", linestyle="--", linewidth=0.9, alpha=0.75, label=f"$f_e$ ({f_ex:g} Hz)")
-    for f_ref, lbl in ((ROTOR_RPM / 60.0, "1P"), (3.0 * ROTOR_RPM / 60.0, "3P")):
+    f1p = f_1p_ref if f_1p_ref is not None else (ROTOR_RPM / 60.0)
+    for k, lbl in ((1, "1P"), (2, "2P"), (3, "3P")):
+        f_ref = k * f1p
         if f_ref <= max_f:
-            ax.axvline(f_ref, color="gray", linestyle=":", linewidth=0.9, alpha=0.8, label=lbl)
+            ax.axvline(f_ref, color="gray", linestyle=":", linewidth=0.9, alpha=0.8, label=f"{lbl} ({f_ref:.2f} Hz)")
 
     ax.set_xlim(0.0, max_f)
     ax.set_xlabel("Frequency [Hz]")
@@ -627,7 +851,7 @@ def plot_result_spectrum(
 
     fig.tight_layout()
     if save_plots:
-        out_path = out_dir / f"spectrum_surge_fx_{case_meta['name']}_{param_str}.pdf"
+        out_path = out_dir / f"spectrum_{case_meta['name'].replace('surge_', '')}_{param_str}.pdf"
         fig.savefig(out_path, format="pdf", bbox_inches="tight")
         print(f"[+] Result spectrum plot saved to: {out_path.resolve()}")
     return fig
@@ -643,6 +867,7 @@ def plot_before_after_timeseries_and_spectra(
     proc_pred_fx: np.ndarray,
     out_dir: Path,
     param_str: str,
+    f_1p_ref: float | None = None,
     save_plots: bool = True,
 ):
     fig, axes = plt.subplots(2, 2, figsize=(12.5, 6.8), sharex="col")
@@ -679,7 +904,9 @@ def plot_before_after_timeseries_and_spectra(
     f_pred, a_pred = compute_discrete_fft_amplitude(proc_pred_fx, proc_dt, max_freq=max_f_proc)
     axes[1, 1].vlines(f_true, 0, a_true, color="black", alpha=0.65, lw=1.0, label="True FFT")
     axes[1, 1].vlines(f_pred, 0, a_pred, color="crimson", alpha=0.88, lw=0.85, label="Pred FFT")
-    for f_ref in (ROTOR_RPM / 60.0, 2.0 * ROTOR_RPM / 60.0, 3.0 * ROTOR_RPM / 60.0):
+    f1p = f_1p_ref if f_1p_ref is not None else (ROTOR_RPM / 60.0)
+    for k in (1, 2, 3):
+        f_ref = k * f1p
         if f_ref <= max_f_proc:
             axes[1, 1].axvline(f_ref, color="gray", linestyle=":", lw=0.8, alpha=0.75)
     axes[1, 1].set_xlim(0.0, max_f_proc)
@@ -691,7 +918,7 @@ def plot_before_after_timeseries_and_spectra(
 
     fig.tight_layout()
     if save_plots:
-        out_path = out_dir / f"before_after_fx_{case_meta['name']}_{param_str}.pdf"
+        out_path = out_dir / f"before_after_{case_meta['name'].replace('surge_', '')}_{param_str}.pdf"
         fig.savefig(out_path, format="pdf", bbox_inches="tight")
         print(f"[+] Before/after plot saved to: {out_path.resolve()}")
     return fig
@@ -790,7 +1017,7 @@ def plot_rollout_with_steady_window(
 
     fig.tight_layout()
     if save_plots:
-        out_path = out_dir / f"rollout_surge_fx_fullseq_{test_name}_{param_str}.pdf"
+        out_path = out_dir / f"rollout_{test_name.replace('surge_', '')}_{param_str}.pdf"
         fig.savefig(out_path, format="pdf", bbox_inches="tight")
         print(f"[+] Rollout plot saved to: {out_path.resolve()}")
     return fig
@@ -828,7 +1055,8 @@ def main():
     if len(surge_cases) < 1:
         raise ValueError("No surge runs found after screening.")
 
-    train_inps, train_targs, val_inps, val_targs = [], [], [], []
+    train_inps, train_targs, train_t_rels, train_run_ids = [], [], [], []
+    val_inps, val_targs, val_t_rels, val_run_ids = [], [], [], []
     dt_ref = None
 
     if SINGLE_RUN_SANITY_CHECK:
@@ -840,14 +1068,19 @@ def main():
         train_cases = [chosen_case]
         test_case = chosen_case
 
-        _, dt, inp, targ = load_and_preprocess_surge_fx(
+        t_arr, dt, inp, targ = load_and_preprocess_surge_fx(
             chosen_case["path"], apply_filter=True, excitation_freq=chosen_case["frequency"]
         )
+        t_rel = (t_arr - t_arr[0]).astype(np.float32)
         dt_ref = dt
         train_inps.append(inp)
         train_targs.append(targ)
+        train_t_rels.append(t_rel)
+        train_run_ids.append(0)
         val_inps.append(inp)
         val_targs.append(targ)
+        val_t_rels.append(t_rel)
+        val_run_ids.append(0)
         print(f"[!] 1-RUN SANITY CHECK ACTIVE: training & evaluating on SAME run '{chosen_case['name']}'")
 
     elif TWO_RUN_TRAIN_ONE_TEST:
@@ -885,17 +1118,22 @@ def main():
         else:
             raise ValueError("Set both entries in TRAIN_RUN_NAMES or leave both as None for automatic selection.")
 
-        for c in train_cases:
-            _, dt, inp, targ = load_and_preprocess_surge_fx(
+        for r_idx, c in enumerate(train_cases):
+            t_arr, dt, inp, targ = load_and_preprocess_surge_fx(
                 c["path"], apply_filter=True, excitation_freq=c["frequency"]
             )
+            t_rel = (t_arr - t_arr[0]).astype(np.float32)
             if dt_ref is None:
                 dt_ref = dt
             split_idx = int(len(inp) * TRAIN_VAL_RUN_SPLIT)
             train_inps.append(inp[:split_idx])
             train_targs.append(targ[:split_idx])
+            train_t_rels.append(t_rel[:split_idx])
+            train_run_ids.append(r_idx)
             val_inps.append(inp[split_idx:])
             val_targs.append(targ[split_idx:])
+            val_t_rels.append(t_rel[split_idx:])  # Continuous run time across Train -> Val
+            val_run_ids.append(r_idx)
 
         print(f"[+] 2-RUN TRAIN / 1-RUN TEST ACTIVE: train={[c['name'] for c in train_cases]} | test='{test_case['name']}'")
 
@@ -912,24 +1150,30 @@ def main():
         test_case = surge_cases[test_idx]
         train_cases = [c for i, c in enumerate(surge_cases) if i != test_idx]
 
-        for c in train_cases:
-            _, dt, inp, targ = load_and_preprocess_surge_fx(
+        for r_idx, c in enumerate(train_cases):
+            t_arr, dt, inp, targ = load_and_preprocess_surge_fx(
                 c["path"], apply_filter=True, excitation_freq=c["frequency"]
             )
+            t_rel = (t_arr - t_arr[0]).astype(np.float32)
             if dt_ref is None:
                 dt_ref = dt
             split_idx = int(len(inp) * SPLIT_RATIO)
             train_inps.append(inp[:split_idx])
             train_targs.append(targ[:split_idx])
+            train_t_rels.append(t_rel[:split_idx])
+            train_run_ids.append(r_idx)
             val_inps.append(inp[split_idx:])
             val_targs.append(targ[split_idx:])
+            val_t_rels.append(t_rel[split_idx:])  # Continuous run time across Train -> Val
+            val_run_ids.append(r_idx)
 
     dt_val = dt_ref if dt_ref is not None else 0.01
     fs_val = 1.0 / dt_val
     win_sec = SEQ_LEN * dt_val
     print(
         f"[+] fs = {fs_val:.1f} Hz (dt = {dt_val:.6f} s) | SEQ_LEN = {SEQ_LEN} -> window = {win_sec:.4f} s | "
-        f"INPUT_DIM = {INPUT_DIM} (sin(2*pi*f*t)={'ON' if INCLUDE_EXCITATION_SINE else 'OFF'}) | {NUM_LAYERS}L"
+        f"INPUT_DIM = {INPUT_DIM} (sin(2*pi*f*t)={'ON' if INCLUDE_EXCITATION_SINE else 'OFF'}) | "
+        f"RotorClock={'ON' if INCLUDE_ROTOR_CLOCK else 'OFF'} (H={ROTOR_HARMONICS}) | {NUM_LAYERS}L"
     )
     print(f"[+] Full-sequence target shape per sample: ({SEQ_LEN}, {OUTPUT_DIM}) | Loss skip: {SEQ_TRAN_SKIP}")
     print(f"[+] Train runs ({len(train_cases)}): {[c['name'] for c in train_cases]}")
@@ -944,9 +1188,9 @@ def main():
     print(f"[+] mean_x: {mean_x} | std_x: {std_x}")
     print(f"[+] mean_y: {mean_y} | std_y: {std_y}")
 
-    def make_fullseq_windows(inp_list, targ_list):
-        xs, ys = [], []
-        for inp, targ in zip(inp_list, targ_list):
+    def make_fullseq_windows(inp_list, targ_list, t_list, r_list):
+        xs, ys, ts, rs = [], [], [], []
+        for inp, targ, tr, rid in zip(inp_list, targ_list, t_list, r_list):
             xn = (inp - mean_x) / std_x
             yn = (targ - mean_y) / std_y
             n = len(xn)
@@ -956,43 +1200,88 @@ def main():
             idx = starts[:, None] + np.arange(SEQ_LEN)
             xs.append(torch.from_numpy(xn[idx]))
             ys.append(torch.from_numpy(yn[idx]))
+            ts.append(torch.from_numpy(tr[idx].astype(np.float32)))
+            rs.append(torch.full((len(starts),), int(rid), dtype=torch.long))
         if not xs:
             raise ValueError(f"No windows created: check SEQ_LEN={SEQ_LEN} against run lengths.")
-        return torch.cat(xs, dim=0), torch.cat(ys, dim=0)
+        return torch.cat(xs, dim=0), torch.cat(ys, dim=0), torch.cat(ts, dim=0), torch.cat(rs, dim=0)
 
-    X_tr, Y_tr = make_fullseq_windows(train_inps, train_targs)
-    X_va, Y_va = make_fullseq_windows(val_inps, val_targs)
-    train_loader = DataLoader(SubsequenceDataset(X_tr, Y_tr), batch_size=BATCH_SIZE, shuffle=True)
+    X_tr, Y_tr, T_tr, R_tr = make_fullseq_windows(train_inps, train_targs, train_t_rels, train_run_ids)
+    X_va, Y_va, T_va, R_va = make_fullseq_windows(val_inps, val_targs, val_t_rels, val_run_ids)
+    train_loader = DataLoader(SubsequenceDataset(X_tr, Y_tr, T_tr, R_tr), batch_size=BATCH_SIZE, shuffle=True)
 
     model = SurgeThrustFullSeqLSTM().to(DEVICE)
+    clock = None
+    if INCLUDE_ROTOR_CLOCK:
+        f_init, t_mids, phi_inits = estimate_clock_init_from_fx(train_t_rels, train_targs)
+        print(
+            f"[+] Clock init from train Fx only: f_1P={f_init:.5f} Hz | "
+            f"phi_0(deg)={[round(float(np.rad2deg(p)), 1) for p in phi_inits]}"
+        )
+        clock = LearnableRotorClock(
+            num_runs=len(train_cases),
+            t_mids=t_mids,
+            f_init=f_init,
+            phi_inits=phi_inits,
+            harmonics=ROTOR_HARMONICS,
+            shared_f1p=GLOBAL_SHARED_F1P,
+        ).to(DEVICE)
+
+    def load_saved_checkpoint():
+        ckpt = torch.load(MODEL_CHECKPOINT, map_location=DEVICE, weights_only=True)
+        if isinstance(ckpt, dict) and "model" in ckpt:
+            model.load_state_dict(ckpt["model"])
+            if clock is not None and ckpt.get("clock") is not None:
+                clock.load_state_dict(ckpt["clock"])
+        else:
+            model.load_state_dict(ckpt)
+
     history = {"epoch": [], "train_loss": [], "val_loss": []}
+    best_ep = 0
+    best_val = float("inf")
 
     if MODEL_CHECKPOINT.exists() and not FORCE_RETRAIN:
-        model.load_state_dict(torch.load(MODEL_CHECKPOINT, map_location=DEVICE))
+        load_saved_checkpoint()
         if HISTORY_CHECKPOINT.exists():
-            history = torch.load(HISTORY_CHECKPOINT)
+            history = torch.load(HISTORY_CHECKPOINT, weights_only=False)
+            best_ep = history.get("best_epoch", 0)
+            best_val = history.get("best_val_loss", float("inf"))
     else:
         criterion = nn.MSELoss()
-        optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
+        if clock is not None:
+            lstm_params = [p for n, p in model.named_parameters() if n != "rot_base"]
+            optimizer = torch.optim.Adam([
+                {"params": lstm_params,      "lr": LEARNING_RATE},
+                {"params": [model.rot_base], "lr": ROT_BASE_LR},
+                {"params": [clock.phi_0],    "lr": CLOCK_LR_PHI},
+                {"params": [clock.f_1p],     "lr": CLOCK_LR_F1P},
+            ])
+            all_params = list(model.parameters()) + list(clock.parameters())
+        else:
+            optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
+            all_params = list(model.parameters())
+
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
             optimizer, mode="min", factor=LR_FACTOR, patience=LR_PATIENCE, min_lr=MIN_LR
         )
-        best_val = float("inf")
         for ep in range(1, EPOCHS + 1):
             model.train()
+            if clock is not None:
+                clock.train()
             tr_sum = 0.0
-            for bx, by in train_loader:
+            for bx, by, bt, br in train_loader:
                 bx, by = bx.to(DEVICE), by.to(DEVICE)
+                bt, br = bt.to(DEVICE), br.to(DEVICE)
                 optimizer.zero_grad(set_to_none=True)
-                preds, _ = model(bx)
+                preds, _ = model(bx, clock=clock, t_rel=bt, run_id=br)
                 loss = compute_seq_loss(criterion, preds, by)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
+                torch.nn.utils.clip_grad_norm_(all_params, GRAD_CLIP)
                 optimizer.step()
                 tr_sum += loss.item() * bx.size(0)
 
             tr_loss = tr_sum / len(X_tr)
-            va_preds = predict_chunked(model, X_va, chunk_size=EVAL_CHUNK_SIZE)
+            va_preds = predict_chunked(model, X_va, clock=clock, T_cpu=T_va, R_cpu=R_va, chunk_size=EVAL_CHUNK_SIZE)
             va_loss = compute_seq_loss(criterion, va_preds, Y_va).item()
             scheduler.step(va_loss)
 
@@ -1000,33 +1289,59 @@ def main():
             history["train_loss"].append(tr_loss)
             history["val_loss"].append(va_loss)
 
-            if va_loss < best_val and SAVE_MODELS:
+            if va_loss < best_val:
                 best_val = va_loss
-                OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-                torch.save(model.state_dict(), MODEL_CHECKPOINT)
+                best_ep = ep
+                if SAVE_MODELS:
+                    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+                    torch.save(
+                        {"model": model.state_dict(), "clock": clock.state_dict() if clock is not None else None},
+                        MODEL_CHECKPOINT,
+                    )
 
             if ep == 1 or ep % 10 == 0 or ep == EPOCHS:
-                print(f"  Epoch [{ep:3d}/{EPOCHS}] | Train MSE: {tr_loss:.6f} | Val MSE: {va_loss:.6f}")
+                clk_str = ""
+                if clock is not None:
+                    f_vals = [round(float(v), 5) for v in clock.f_1p.detach().cpu().tolist()]
+                    p_vals = [round(float(np.rad2deg(v)), 1) for v in clock.phi_0.detach().cpu().tolist()]
+                    clk_str = f" | f1P={f_vals} phi0={p_vals}"
+                print(f"  Epoch [{ep:3d}/{EPOCHS}] | Train MSE: {tr_loss:.6f} | Val MSE: {va_loss:.6f}{clk_str}")
 
+        history["best_epoch"] = best_ep
+        history["best_val_loss"] = best_val
         if SAVE_MODELS:
             OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
             torch.save(history, HISTORY_CHECKPOINT)
+            if RELOAD_BEST_CHECKPOINT and MODEL_CHECKPOINT.exists():
+                load_saved_checkpoint()
+                print(f"[+] Reloaded best checkpoint (epoch {best_ep}, Val MSE={best_val:.6f}).")
+
+    f1p_learned = float(clock.f_1p.mean().item()) if clock is not None else None
+    if clock is not None:
+        print(
+            f"[+] Clock @ eval -> f_1P={[round(float(v), 5) for v in clock.f_1p.detach().cpu().tolist()]} Hz | "
+            f"phi_0={[round(float(np.rad2deg(v)), 1) for v in clock.phi_0.detach().cpu().tolist()]} deg"
+        )
 
     rollout_step = max(1, STRIDE)
 
-    # 1. Verify fit on training run(s) + early/late NRMSE split
+    # 1. Verify fit on training run(s): full run + separate Train/Val slices
     train_rollouts = []
     first_tr_true, first_tr_pred = None, None
-    for c in train_cases:
-        _, dt_tr, tr_inp, tr_targ = load_and_preprocess_surge_fx(
+    for r_idx, c in enumerate(train_cases):
+        t_tr_arr, dt_tr, tr_inp, tr_targ = load_and_preprocess_surge_fx(
             c["path"], apply_filter=True, excitation_freq=c["frequency"]
         )
+        t_tr_rel = (t_tr_arr - t_tr_arr[0]).astype(np.float32)
         res = rollout_full_sequence_run(
             model,
             (tr_inp - mean_x) / std_x,
             (tr_targ - mean_y) / std_y,
             mean_y,
             std_y,
+            t_rel=t_tr_rel,
+            clock=clock,
+            run_id_val=r_idx,
             rollout_stride=rollout_step,
             warmup_skip=ROLLOUT_WARMUP_SKIP,
         )
@@ -1037,33 +1352,70 @@ def main():
             if first_tr_true is None:
                 first_tr_true, first_tr_pred = t_f, p_f
 
+        tr_slice_res = rollout_full_sequence_run(
+            model, (train_inps[r_idx] - mean_x) / std_x, (train_targs[r_idx] - mean_y) / std_y,
+            mean_y, std_y, t_rel=train_t_rels[r_idx], clock=clock, run_id_val=r_idx,
+            rollout_stride=rollout_step, warmup_skip=ROLLOUT_WARMUP_SKIP,
+        )
+        va_slice_res = rollout_full_sequence_run(
+            model, (val_inps[r_idx] - mean_x) / std_x, (val_targs[r_idx] - mean_y) / std_y,
+            mean_y, std_y, t_rel=val_t_rels[r_idx], clock=clock, run_id_val=r_idx,
+            rollout_stride=rollout_step, warmup_skip=ROLLOUT_WARMUP_SKIP,
+        ) if not SINGLE_RUN_SANITY_CHECK else None
+        if tr_slice_res is not None and va_slice_res is not None:
+            print(
+                f"[Train/Val Split] {c['name']:26s} | Train NRMSE: {tr_slice_res[2]*100:.2f}% | "
+                f"Val NRMSE: {va_slice_res[2]*100:.2f}%"
+            )
+
     for name, _, _, n_err, early_err, late_err in train_rollouts:
         print(
-            f"[Train Rollout] {name:28s} | Fx NRMSE: {n_err * 100:.2f}% "
+            f"[Train Rollout]   {name:26s} | Fx NRMSE: {n_err * 100:.2f}% "
             f"(early 0-{EARLY_SPLIT_SEC:g}s: {early_err * 100:.2f}% | late: {late_err * 100:.2f}%)"
         )
 
-    # 2. Evaluate rollout on test run
-    _, dt_te, te_inp, te_targ = load_and_preprocess_surge_fx(
+    # 2. Evaluate rollout on test run (reports both Kin-Only & causal 5s phi_0 lock when clock is ON)
+    t_te_arr, dt_te, te_inp, te_targ = load_and_preprocess_surge_fx(
         test_case["path"], apply_filter=True, excitation_freq=test_case["frequency"]
     )
+    t_te_rel = (t_te_arr - t_te_arr[0]).astype(np.float32)
     te_inp_scaled = (te_inp - mean_x) / std_x
-    te_true, te_pred, te_nrmse = rollout_full_sequence_run(
-        model,
-        te_inp_scaled,
-        (te_targ - mean_y) / std_y,
-        mean_y,
-        std_y,
-        rollout_stride=rollout_step,
-        warmup_skip=ROLLOUT_WARMUP_SKIP,
-    )
+    te_targ_scaled = (te_targ - mean_y) / std_y
+
+    if clock is not None and not SINGLE_RUN_SANITY_CHECK:
+        _, _, te_nrmse_kin = rollout_full_sequence_run(
+            model, te_inp_scaled, te_targ_scaled, mean_y, std_y,
+            t_rel=t_te_rel, clock=clock, use_rotor_branch=False,
+            rollout_stride=rollout_step, warmup_skip=ROLLOUT_WARMUP_SKIP,
+        )
+        print(f"[Test Kin-Only]   {test_case['name']:26s} | Open-Loop Fx NRMSE: {te_nrmse_kin * 100:.2f}%")
+        f_lock, phi_lock, used_sec = lock_test_phase_causal(
+            model, clock, te_inp_scaled, te_targ_scaled, t_te_rel, dt_te, lock_sec=TEST_PHASE_LOCK_SEC
+        )
+        print(
+            f"[Causal Lock]     {test_case['name']:26s} | f_1P={f_lock:.5f} Hz | "
+            f"phi_0={np.rad2deg(phi_lock):+.1f} deg (first {used_sec:.2f}s of Fx)"
+        )
+        te_true, te_pred, te_nrmse = rollout_full_sequence_run(
+            model, te_inp_scaled, te_targ_scaled, mean_y, std_y,
+            t_rel=t_te_rel, clock=clock, use_rotor_branch=True,
+            fixed_f1p=f_lock, fixed_phi0=phi_lock, fixed_tmid=0.0,
+            rollout_stride=rollout_step, warmup_skip=ROLLOUT_WARMUP_SKIP,
+        )
+    else:
+        te_true, te_pred, te_nrmse = rollout_full_sequence_run(
+            model, te_inp_scaled, te_targ_scaled, mean_y, std_y,
+            t_rel=t_te_rel, clock=clock, run_id_val=0 if clock is not None else None,
+            rollout_stride=rollout_step, warmup_skip=ROLLOUT_WARMUP_SKIP,
+        )
+
     te_early, te_late = compute_early_late_nrmse(te_true, te_pred, dt_te, split_sec=EARLY_SPLIT_SEC)
     print(
-        f"[Test Rollout]  {test_case['name']:28s} | Fx NRMSE: {te_nrmse * 100:.2f}% "
+        f"[Test Rollout]    {test_case['name']:26s} | Fx NRMSE: {te_nrmse * 100:.2f}% "
         f"(early 0-{EARLY_SPLIT_SEC:g}s: {te_early * 100:.2f}% | late: {te_late * 100:.2f}%)"
     )
 
-    param_str = f"{NUM_LAYERS}L_{_sin_tag}_{_win_tag}_ep{len(history.get('epoch', [])) or EPOCHS}_stride{STRIDE}_seq{SEQ_LEN}"
+    param_str = f"{NUM_LAYERS}L_ep{len(history.get('epoch', [])) or EPOCHS}"
     figs_to_show = []
 
     if PLOT_CONVERGENCE:
@@ -1118,6 +1470,7 @@ def main():
             nrmse=te_nrmse,
             out_dir=OUTPUT_DIR,
             param_str=param_str,
+            f_1p_ref=f1p_learned,
             save_plots=SAVE_PLOTS,
         )
         if fig_spec is not None:
@@ -1141,6 +1494,7 @@ def main():
             proc_pred_fx=te_pred,
             out_dir=OUTPUT_DIR,
             param_str=param_str,
+            f_1p_ref=f1p_learned,
             save_plots=SAVE_PLOTS,
         )
         if fig_ba is not None:
